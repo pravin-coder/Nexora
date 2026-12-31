@@ -68,6 +68,8 @@ const CHUNK_MAX_RETRIES = 3;
 
 interface UploadSessionInfo {
   id: string;
+  parentId?: string | null;
+  fileName?: string;
   totalSize: number;
   totalChunks: number;
   uploadedChunks: string;
@@ -110,6 +112,64 @@ function parseChunkIndexes(raw: string | null | undefined): Set<number> {
 
 function sleep(ms: number): Promise<void> {
   return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+const FINGERPRINT_WINDOW_BYTES = 64 * 1024; // 64 KiB per sampled window
+const FINGERPRINT_MAX_WINDOWS = 16; // Up to 16 evenly spaced windows across the entire file (1 MiB max)
+
+async function computeFileContentFingerprint(file: File): Promise<string> {
+  const size = file.size;
+  const parts: Uint8Array[] = [new TextEncoder().encode(`nx-fp-v2:${size}:`)];
+
+  if (size <= FINGERPRINT_WINDOW_BYTES * FINGERPRINT_MAX_WINDOWS) {
+    // Small/medium files: read entire file content for an exact digest.
+    parts.push(new Uint8Array(await file.slice(0, size).arrayBuffer()));
+  } else {
+    // Large files: sample evenly spaced windows spanning the full file length.
+    const maxOffset = size - FINGERPRINT_WINDOW_BYTES;
+    const offsets = new Set<number>();
+    for (let i = 0; i < FINGERPRINT_MAX_WINDOWS; i++) {
+      offsets.add(Math.floor((maxOffset * i) / (FINGERPRINT_MAX_WINDOWS - 1)));
+    }
+    const sortedOffsets = Array.from(offsets).sort((a, b) => a - b);
+    for (const offset of sortedOffsets) {
+      parts.push(new TextEncoder().encode(`@${offset}:`));
+      parts.push(new Uint8Array(await file.slice(offset, offset + FINGERPRINT_WINDOW_BYTES).arrayBuffer()));
+    }
+  }
+
+  let totalLen = 0;
+  for (const p of parts) totalLen += p.length;
+  const combined = new Uint8Array(totalLen);
+  let pos = 0;
+  for (const p of parts) {
+    combined.set(p, pos);
+    pos += p.length;
+  }
+
+  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', combined);
+    const bytes = new Uint8Array(digest);
+    let hex = '';
+    for (let i = 0; i < bytes.length; i++) {
+      hex += bytes[i].toString(16).padStart(2, '0');
+    }
+    return hex;
+  }
+
+  // Fallback non-crypto 128-bit fingerprint for insecure contexts where SubtleCrypto is unavailable.
+  let h1 = 0x811c9dc5;
+  let h2 = 0x01000193;
+  let h3 = 0x9e3779b9;
+  let h4 = 0x85ebca6b;
+  for (let i = 0; i < combined.length; i++) {
+    const b = combined[i];
+    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
+    h2 = Math.imul(h2 ^ b ^ (i & 0xff), 0x85ebca6b) >>> 0;
+    h3 = Math.imul(h3 ^ b ^ ((i >>> 8) & 0xff), 0xc2b2ae35) >>> 0;
+    h4 = Math.imul(h4 ^ b ^ ((i >>> 16) & 0xff), 0x27d4eb2f) >>> 0;
+  }
+  return [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, '0')).join('');
 }
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -179,7 +239,13 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
     credentials: 'include',
   });
 
-  if (res.status === 401 && retry && !path.startsWith('/api/v1/auth/')) {
+  const pathname = path.split('?')[0];
+  const isAuthEndpointWithoutRefresh =
+    pathname === '/api/v1/auth/login' ||
+    pathname === '/api/v1/auth/register' ||
+    pathname === '/api/v1/auth/refresh';
+
+  if (res.status === 401 && retry && !isAuthEndpointWithoutRefresh) {
     const refreshed = await tryRefresh();
     if (refreshed) {
       return request<T>(path, init, false);
@@ -297,9 +363,10 @@ export const api = {
       return item;
     }
 
-    // Resumable chunked upload with session reuse and exponential backoff retries
+    // Resumable chunked upload with content fingerprint, session reuse, and exponential backoff retries
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
-    const fingerprint = `${parentId ?? 'root'}:${file.name}:${file.size}:${file.lastModified}`;
+    const contentFingerprint = await computeFileContentFingerprint(file);
+    const fingerprint = `${parentId ?? 'root'}:${file.name}:${file.size}:${file.lastModified}:${contentFingerprint}`;
     let sessionId: string | null = null;
     let completedChunks = new Set<number>();
 
@@ -311,6 +378,7 @@ export const api = {
         if (
           existing.status === 'ACTIVE' &&
           notExpired &&
+          (existing.parentId ?? null) === (parentId ?? null) &&
           existing.totalSize === file.size &&
           existing.totalChunks === totalChunks
         ) {
@@ -449,6 +517,32 @@ export const api = {
       { method: 'POST' }
     );
     return { ...res, url: apiUrl(res.url) };
+  },
+
+  async createSignedMediaUrls(
+    items: Array<{ id: string; purpose: 'view' | 'thumb' | 'download' }>
+  ): Promise<Record<string, { url: string; token: string; purpose: string; expiresIn: number }>> {
+    if (items.length === 0) return {};
+    const BATCH_LIMIT = 120;
+    const map: Record<string, { url: string; token: string; purpose: string; expiresIn: number }> = {};
+    for (let offset = 0; offset < items.length; offset += BATCH_LIMIT) {
+      const chunk = items.slice(offset, offset + BATCH_LIMIT);
+      const res = await request<{
+        items: Array<{ id: string; purpose: string; url: string; token: string; expiresIn: number }>;
+      }>('/api/v1/files/signed-urls', {
+        method: 'POST',
+        body: JSON.stringify({ items: chunk }),
+      });
+      for (const entry of res.items) {
+        map[`${entry.id}:${entry.purpose}`] = {
+          url: apiUrl(entry.url),
+          token: entry.token,
+          purpose: entry.purpose,
+          expiresIn: entry.expiresIn,
+        };
+      }
+    }
+    return map;
   },
 
   async resolveMediaUrl(id: string, purpose: 'view' | 'thumb' | 'download'): Promise<string> {

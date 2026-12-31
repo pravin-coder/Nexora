@@ -1,6 +1,7 @@
 import { useRef, useState, type DragEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
+  AlertCircle,
   ChevronRight,
   Download,
   File as FileIcon,
@@ -10,6 +11,7 @@ import {
   LayoutGrid,
   List,
   Pencil,
+  RefreshCw,
   RotateCcw,
   Search,
   Trash2,
@@ -41,7 +43,13 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
 
   const currentParentId = trashed ? null : breadcrumbs[breadcrumbs.length - 1].id;
 
-  const { data: items = [], isLoading } = useQuery({
+  const {
+    data: items = [],
+    isLoading,
+    isError,
+    error,
+    refetch,
+  } = useQuery({
     queryKey: ['files', currentParentId, trashed, search],
     queryFn: () => api.listFiles(currentParentId, trashed, search),
   });
@@ -248,6 +256,24 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
       <div className="flex-1 overflow-y-auto p-6">
         {isLoading ? (
           <div className="text-sm text-slate-500">Loading files...</div>
+        ) : isError ? (
+          <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-rose-500/30 bg-rose-500/5 text-center px-6">
+            <AlertCircle className="h-10 w-10 text-rose-400 mb-3" />
+            <p className="text-sm font-medium text-rose-200">
+              {trashed ? 'Failed to load trash' : 'Failed to load files'}
+            </p>
+            <p className="text-xs text-rose-300/80 mt-1">
+              {error instanceof Error ? error.message : 'An unexpected error occurred.'}
+            </p>
+            <button
+              type="button"
+              onClick={() => void refetch()}
+              className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-500/20"
+            >
+              <RefreshCw className="h-3.5 w-3.5" />
+              Retry
+            </button>
+          </div>
         ) : items.length === 0 ? (
           <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-dashed border-slate-800 text-center">
             <Folder className="h-10 w-10 text-slate-700 mb-3" />

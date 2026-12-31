@@ -28,6 +28,7 @@ import java.nio.charset.StandardCharsets;
 import java.nio.file.Files;
 import java.nio.file.Path;
 import java.time.Instant;
+import java.util.ArrayList;
 import java.util.List;
 
 @RestController
@@ -40,6 +41,10 @@ public class FileController {
     private final NexoraProperties properties;
 
     public record SignedUrlResponse(String url, String token, String purpose, long expiresIn) {}
+    public record BatchSignedUrlItem(String id, String purpose) {}
+    public record BatchSignedUrlRequest(List<BatchSignedUrlItem> items) {}
+    public record BatchSignedUrlResult(String id, String purpose, String url, String token, long expiresIn) {}
+    public record BatchSignedUrlResponse(List<BatchSignedUrlResult> items) {}
 
     public record FileItemDto(
             String id,
@@ -102,6 +107,48 @@ public class FileController {
         String token = jwtService.generateMediaToken(principal.userId(), id, normalized, user.tokenVersion());
         String url = "/api/v1/media/" + id + "/" + normalized + "?token=" + URLEncoder.encode(token, StandardCharsets.UTF_8);
         return new SignedUrlResponse(url, token, normalized, JwtService.MEDIA_TOKEN_TTL_SECONDS);
+    }
+
+    @PostMapping("/signed-urls")
+    public BatchSignedUrlResponse createSignedUrls(
+            @AuthenticationPrincipal NexoraPrincipal principal,
+            @RequestBody BatchSignedUrlRequest req
+    ) {
+        if (req == null || req.items() == null || req.items().isEmpty()) {
+            return new BatchSignedUrlResponse(List.of());
+        }
+        if (req.items().size() > 120) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot sign more than 120 items per request");
+        }
+        UserRecord user = userRepository.findById(principal.userId())
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Account not found"));
+        List<BatchSignedUrlResult> results = new ArrayList<>(req.items().size());
+        for (BatchSignedUrlItem entry : req.items()) {
+            if (entry == null || entry.id() == null || entry.id().isBlank()) {
+                continue;
+            }
+            String rawPurpose = entry.purpose() == null ? "view" : entry.purpose();
+            String normalized = rawPurpose.trim().toLowerCase();
+            if (!"view".equals(normalized) && !"thumb".equals(normalized) && !"download".equals(normalized)) {
+                throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid purpose; expected view, thumb, or download");
+            }
+            FileItemRecord item;
+            try {
+                item = fileService.getOwnedItem(principal.userId(), entry.id());
+            } catch (ApiException ex) {
+                if (ex.getStatus() == HttpStatus.NOT_FOUND) {
+                    continue;
+                }
+                throw ex;
+            }
+            if (item.folder() || item.trashed()) {
+                continue;
+            }
+            String token = jwtService.generateMediaToken(principal.userId(), item.id(), normalized, user.tokenVersion());
+            String url = "/api/v1/media/" + item.id() + "/" + normalized + "?token=" + URLEncoder.encode(token, StandardCharsets.UTF_8);
+            results.add(new BatchSignedUrlResult(item.id(), normalized, url, token, JwtService.MEDIA_TOKEN_TTL_SECONDS));
+        }
+        return new BatchSignedUrlResponse(results);
     }
 
     @GetMapping

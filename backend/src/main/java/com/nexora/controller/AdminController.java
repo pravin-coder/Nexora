@@ -155,9 +155,15 @@ public class AdminController {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Admins cannot disable their own account");
         }
         userRepository.updateQuotaAndEnabled(id, req.quotaBytes(), req.enabled());
+        boolean disabled = Boolean.FALSE.equals(req.enabled());
+        if (disabled) {
+            userRepository.incrementTokenVersion(id);
+            refreshTokenRepository.revokeAllForUser(id);
+        }
         auditLogRepository.log(
                 admin.userId(), admin.email(), "ADMIN_UPDATE_USER", "USER", id,
-                "quotaBytes=" + req.quotaBytes() + ", enabled=" + req.enabled(),
+                "quotaBytes=" + req.quotaBytes() + ", enabled=" + req.enabled()
+                        + (disabled ? "; token_version incremented and all sessions revoked" : ""),
                 ClientIpResolver.resolve(request, properties.getTrustedProxyList())
         );
         return authService.toProfile(userRepository.findById(id).orElseThrow());

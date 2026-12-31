@@ -9,6 +9,8 @@ import com.nexora.repository.AuditLogRepository;
 import com.nexora.repository.FileItemRepository;
 import com.nexora.repository.UploadSessionRepository;
 import com.nexora.repository.UserRepository;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
 import org.springframework.web.multipart.MultipartFile;
@@ -30,6 +32,8 @@ import java.util.stream.Collectors;
 
 @Service
 public class FileService {
+    private static final Logger log = LoggerFactory.getLogger(FileService.class);
+
     private final NexoraProperties properties;
     private final FileItemRepository fileItemRepository;
     private final UserRepository userRepository;
@@ -313,8 +317,10 @@ public class FileService {
         boolean quotaReserved = false;
         long reservedBytes = 0L;
         boolean completed = false;
+        boolean shouldCleanupSession = false;
 
         try (ConcurrencyControlService.UploadPermit ignored = concurrencyControlService.acquireUploadPermit()) {
+            shouldCleanupSession = true;
             storagePathService.provisionUserRoot(storageUuid);
             Files.createDirectories(storagePathService.getTempDir());
 
@@ -423,10 +429,12 @@ public class FileService {
             if (quotaReserved && !completed) {
                 userRepository.releaseQuota(ownerId, reservedBytes);
             }
-            if (!completed) {
-                uploadSessionRepository.updateStatus(sessionId, "FAILED");
+            if (shouldCleanupSession) {
+                if (!completed) {
+                    uploadSessionRepository.updateStatus(sessionId, "FAILED");
+                }
+                cleanupChunkDirectory(chunkDir, session.totalChunks());
             }
-            cleanupChunkDirectory(chunkDir, session.totalChunks());
         }
     }
 
@@ -534,17 +542,25 @@ public class FileService {
             fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
             return;
         }
-        try {
-            if (item.storageRelPath() != null) {
-                Path filePath = storagePathService.resolveUserFile(storageUuid, item.storageRelPath());
-                Files.deleteIfExists(filePath);
-            }
-            if (item.thumbnailRelPath() != null) {
-                Path thumbPath = storagePathService.resolveUserFile(storageUuid, item.thumbnailRelPath());
+        if (item.thumbnailRelPath() != null) {
+            Path thumbPath = storagePathService.resolveUserFile(storageUuid, item.thumbnailRelPath());
+            try {
                 Files.deleteIfExists(thumbPath);
+            } catch (IOException e) {
+                log.error("Failed to delete thumbnail {} for file {} (owner {})", thumbPath, item.id(), ownerId, e);
+                throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
+                        "Failed to delete file thumbnail from disk; please retry");
             }
-        } catch (IOException ignored) {
-            // Still remove DB record so user isn't stuck with orphaned metadata
+        }
+        if (item.storageRelPath() != null) {
+            Path filePath = storagePathService.resolveUserFile(storageUuid, item.storageRelPath());
+            try {
+                Files.deleteIfExists(filePath);
+            } catch (IOException e) {
+                log.error("Failed to delete stored file {} for file {} (owner {})", filePath, item.id(), ownerId, e);
+                throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
+                        "Failed to delete stored file from disk; please retry");
+            }
         }
         fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
         userRepository.adjustUsedBytes(ownerId, -item.sizeBytes());
@@ -552,6 +568,24 @@ public class FileService {
 
     public FileItemRecord restoreItem(String ownerId, String email, String fileId, String ip) {
         FileItemRecord item = getOwnedItem(ownerId, fileId);
+        // Prevent restoring an item whose ancestor folder is still in trash.
+        String currentParentId = item.parentId();
+        Set<String> visited = new HashSet<>();
+        while (currentParentId != null && !currentParentId.isBlank() && visited.add(currentParentId)) {
+            Optional<FileItemRecord> ancestorOpt = fileItemRepository.findByIdAndOwner(currentParentId, ownerId);
+            if (ancestorOpt.isEmpty()) {
+                break;
+            }
+            FileItemRecord ancestor = ancestorOpt.get();
+            if (ancestor.trashed()) {
+                throw new ApiException(
+                        HttpStatus.CONFLICT,
+                        "Cannot restore \"" + item.name() + "\" because parent folder \"" + ancestor.name()
+                                + "\" is still in trash. Restore the parent folder first."
+                );
+            }
+            currentParentId = ancestor.parentId();
+        }
         Instant now = Instant.now();
         fileItemRepository.setTrashed(fileId, ownerId, false, null, now);
         if (item.folder()) {

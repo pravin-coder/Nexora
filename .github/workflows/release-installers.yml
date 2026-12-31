@@ -36,6 +36,8 @@ jobs:
   build-linux-deb:
     needs: verify-web
     runs-on: ubuntu-24.04
+    env:
+      VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
     steps:
       - uses: actions/checkout@v4
 
@@ -58,8 +60,6 @@ jobs:
             libgtk-3-dev
 
       - name: Build shared web UI
-        env:
-          VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
         run: |
           npm --prefix web ci || npm --prefix web install
           npm --prefix web run build
@@ -78,6 +78,8 @@ jobs:
   build-windows-installer:
     needs: verify-web
     runs-on: windows-latest
+    env:
+      VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
     steps:
       - uses: actions/checkout@v4
 
@@ -88,8 +90,6 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
 
       - name: Build shared web UI
-        env:
-          VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
         run: |
           npm --prefix web install
           npm --prefix web run build

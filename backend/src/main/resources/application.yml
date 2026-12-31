@@ -55,7 +55,7 @@ nexora:
   storage-root: ${STORAGE_ROOT:./data/storage}
   temp-dir: ${APP_TEMP_DIR:./data/tmp}
   public-base-url: ${PUBLIC_BASE_URL:https://homeserver.tail9f57bb.ts.net}
-  cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://homeserver.tail9f57bb.ts.net,http://localhost:5173,http://tauri.localhost,https://tauri.localhost,capacitor://localhost,http://localhost}
+  cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://homeserver.tail9f57bb.ts.net,http://localhost:5173,http://tauri.localhost,https://tauri.localhost,capacitor://localhost,http://localhost,https://localhost}
   default-user-quota-bytes: ${DEFAULT_USER_QUOTA_BYTES:21474836480}
   max-file-size-bytes: ${MAX_FILE_SIZE:524288000}
   upload-chunk-size-bytes: ${UPLOAD_CHUNK_SIZE:5242880}

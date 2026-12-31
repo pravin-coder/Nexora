@@ -52,7 +52,7 @@ class TokenVersionRevocationTest {
     @Autowired
     private PasswordEncoder passwordEncoder;
 
-    private record AuthSession(String accessToken, String userId) {}
+    private record AuthSession(String accessToken, String refreshToken, String userId) {}
 
     private AuthSession register(String email, String password) throws Exception {
         MvcResult result = mockMvc.perform(post("/api/v1/auth/register")
@@ -63,7 +63,11 @@ class TokenVersionRevocationTest {
                 .andExpect(status().isCreated())
                 .andReturn();
         JsonNode json = objectMapper.readTree(result.getResponse().getContentAsString());
-        return new AuthSession(json.get("accessToken").asText(), json.get("user").get("id").asText());
+        return new AuthSession(
+                json.get("accessToken").asText(),
+                json.get("refreshToken").asText(),
+                json.get("user").get("id").asText()
+        );
     }
 
     private String login(String email, String password) throws Exception {
@@ -185,6 +189,76 @@ class TokenVersionRevocationTest {
 
         // Newly issued token with the reset password works
         String freshUserToken = login("tv-target@example.com", "ResetStrongPass789!");
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + freshUserToken))
+                .andExpect(status().isOk());
+    }
+
+    @Test
+    void adminDisableAndReenableRevokesOldRefreshAndAccessTokens() throws Exception {
+        String adminId = UUID.randomUUID().toString();
+        Instant now = Instant.now();
+        userRepository.insert(new UserRecord(
+                adminId,
+                "tv-disable-admin@example.com",
+                passwordEncoder.encode("AdminStrongPass123!"),
+                "Admin",
+                "ROLE_ADMIN",
+                UUID.randomUUID().toString(),
+                100_000_000L,
+                0L,
+                true,
+                0,
+                now,
+                now
+        ));
+        String adminToken = login("tv-disable-admin@example.com", "AdminStrongPass123!");
+
+        AuthSession target = register("tv-disable-user@example.com", "UserInitialPass123!");
+
+        // Both access token and refresh token work initially
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + target.accessToken()))
+                .andExpect(status().isOk());
+
+        // Admin disables the account
+        mockMvc.perform(patch("/api/v1/admin/users/" + target.userId())
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"enabled":false}
+                                """))
+                .andExpect(status().isOk());
+
+        // Old access and refresh tokens are rejected while disabled
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + target.accessToken()))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/v1/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"refreshToken":"%s"}
+                                """.formatted(target.refreshToken())))
+                .andExpect(status().isUnauthorized());
+
+        // Admin re-enables the account
+        mockMvc.perform(patch("/api/v1/admin/users/" + target.userId())
+                        .header("Authorization", "Bearer " + adminToken)
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"enabled":true}
+                                """))
+                .andExpect(status().isOk());
+
+        // Previously issued access token and refresh token remain revoked after re-enable
+        mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + target.accessToken()))
+                .andExpect(status().isUnauthorized());
+        mockMvc.perform(post("/api/v1/auth/refresh")
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"refreshToken":"%s"}
+                                """.formatted(target.refreshToken())))
+                .andExpect(status().isUnauthorized());
+
+        // Fresh login after re-enable succeeds
+        String freshUserToken = login("tv-disable-user@example.com", "UserInitialPass123!");
         mockMvc.perform(get("/api/v1/auth/me").header("Authorization", "Bearer " + freshUserToken))
                 .andExpect(status().isOk());
     }

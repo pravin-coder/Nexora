@@ -97,6 +97,8 @@ cd android && ./gradlew assembleDebug
 # Output: mobile-capacitor/android/app/build/outputs/apk/debug/app-debug.apk
 ```
 
+> **CORS for Capacitor / Desktop shells**: `mobile-capacitor/capacitor.config.ts` uses `androidScheme: 'https'`, so Android WebView sends `Origin: https://localhost`. Ensure `CORS_ALLOWED_ORIGINS` in `.env` includes `https://localhost` (as well as `capacitor://localhost` for iOS/legacy Capacitor and `http://tauri.localhost`, `https://tauri.localhost` for Tauri). The defaults in `application.yml` and `.env.example` already include these origins.
+
 See [docs/CAPACITY_AND_MIGRATION.md](docs/CAPACITY_AND_MIGRATION.md) for concurrency sizing, k6 load testing, and the native Kotlin migration path.
 
 ## Account Security & Recovery
