@@ -5,6 +5,7 @@ COPY pom.xml .
 RUN mvn -B dependency:go-offline
 COPY src ./src
 RUN mvn -B package -DskipTests
+RUN jar tf /app/target/nexora-backend-*.jar | grep -q 'sqlite-jdbc-'
 
 FROM eclipse-temurin:21-jre-jammy
 RUN apt-get update && apt-get install -y --no-install-recommends curl && rm -rf /var/lib/apt/lists/*
@@ -14,4 +15,4 @@ RUN mkdir -p /data/storage /data/db /data/tmp && chown -R nexora:nexora /data /a
 COPY --from=build /app/target/nexora-backend-*.jar /app/app.jar
 USER nexora
 EXPOSE 8080
-ENTRYPOINT ["java", "-jar", "/app/app.jar"]
+ENTRYPOINT ["java", "-Dorg.sqlite.tmpdir=/data/tmp", "-jar", "/app/app.jar"]

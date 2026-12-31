@@ -23,6 +23,7 @@ services:
         -XX:+UseG1GC
         -XX:+ExitOnOutOfMemoryError
         -Djava.awt.headless=true
+        -Dorg.sqlite.tmpdir=/data/tmp
     volumes:
       - nexora_storage:/data/storage
       - nexora_db:/data/db
