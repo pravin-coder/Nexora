@@ -89,8 +89,8 @@ export default function App() {
 
       {/* Sidebar */}
       <aside
-        className={`fixed inset-y-0 left-0 z-50 w-60 shrink-0 border-r border-slate-800 bg-slate-900 md:bg-slate-900/50 flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
-          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        className={`fixed inset-y-0 left-0 z-50 w-60 shrink-0 border-r border-slate-800 bg-slate-900 md:bg-slate-900/50 flex flex-col transition-transform duration-200 md:static md:translate-x-0 md:visible ${
+          sidebarOpen ? 'translate-x-0 visible' : '-translate-x-full invisible'
         }`}
       >
         <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-slate-800">

@@ -137,7 +137,7 @@ public class FileService {
         String fileId = UUID.randomUUID().toString();
         String relPath = "files/" + fileId + ext;
 
-        try (ConcurrencyControlService.UploadPermit ignored = concurrencyControlService.acquireUploadPermit()) {
+        try (ConcurrencyControlService.UploadPermit permit = concurrencyControlService.acquireUploadPermit()) {
             storagePathService.provisionUserRoot(storageUuid);
             Path tempFile = Files.createTempFile(storagePathService.getTempDir(), "nx-up-", ".tmp");
             String sha256;
@@ -200,13 +200,15 @@ public class FileService {
             } finally {
                 try {
                     Files.deleteIfExists(tempFile);
-                } catch (IOException ignored) {
+                } catch (IOException tempCleanupEx) {
+                    log.debug("Failed to delete temp upload file {}", tempFile, tempCleanupEx);
                 }
                 if (!persisted && quotaReserved) {
                     userRepository.releaseQuota(ownerId, written);
                     try {
                         Files.deleteIfExists(target);
-                    } catch (IOException ignored) {
+                    } catch (IOException targetCleanupEx) {
+                        log.debug("Failed to delete rolled-back upload target {}", target, targetCleanupEx);
                     }
                 }
             }
@@ -280,17 +282,79 @@ public class FileService {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Chunk index out of range");
         }
 
-        try (ConcurrencyControlService.UploadPermit ignored = concurrencyControlService.acquireUploadPermit()) {
+        long maxChunkBytes = Math.max(1L, properties.getUploadChunkSizeBytes());
+        long maxAllowedForChunk = Math.min(maxChunkBytes, session.totalSize());
+
+        try (ConcurrencyControlService.UploadPermit permit = concurrencyControlService.acquireUploadPermit()) {
             Path chunkDir = storagePathService.resolveChunkDir(sessionId);
             Files.createDirectories(chunkDir);
-            Path chunkFile = chunkDir.resolve("chunk_" + index + ".part");
-            Files.copy(data, chunkFile, StandardCopyOption.REPLACE_EXISTING);
+            Path tempChunk = Files.createTempFile(chunkDir, "chunk_" + index + "_", ".tmp");
+            Path finalChunk = chunkDir.resolve("chunk_" + index + ".part");
+            boolean moved = false;
+            try {
+                long bytesWritten = 0L;
+                byte[] buffer = new byte[64 * 1024];
+                try (OutputStream out = Files.newOutputStream(tempChunk)) {
+                    int read;
+                    while ((read = data.read(buffer)) != -1) {
+                        bytesWritten += read;
+                        if (bytesWritten > maxAllowedForChunk) {
+                            throw new ApiException(
+                                    HttpStatus.PAYLOAD_TOO_LARGE,
+                                    "Chunk exceeds maximum allowed size of " + maxAllowedForChunk + " bytes"
+                            );
+                        }
+                        out.write(buffer, 0, read);
+                    }
+                }
+                if (bytesWritten <= 0) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "Chunk body is empty");
+                }
 
-            Set<Integer> uploaded = parseChunks(session.uploadedChunks());
-            uploaded.add(index);
-            String serialized = uploaded.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
-            uploadSessionRepository.updateUploadedChunks(sessionId, serialized);
-            return uploaded;
+                // Re-verify session is still ACTIVE before atomically publishing the .part file.
+                UploadSessionRecord prePublish = uploadSessionRepository.findByIdAndOwner(sessionId, ownerId)
+                        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Upload session not found"));
+                if (!"ACTIVE".equals(prePublish.status())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "Upload session is no longer active");
+                }
+
+                try {
+                    Files.move(tempChunk, finalChunk, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+                } catch (AtomicMoveNotSupportedException moveEx) {
+                    Files.move(tempChunk, finalChunk, StandardCopyOption.REPLACE_EXISTING);
+                }
+                moved = true;
+            } finally {
+                if (!moved) {
+                    try {
+                        Files.deleteIfExists(tempChunk);
+                    } catch (IOException chunkCleanupEx) {
+                        log.debug("Failed to delete temp chunk file {}", tempChunk, chunkCleanupEx);
+                    }
+                }
+            }
+
+            // Optimistic CAS loop prevents concurrent chunk PUTs from dropping each other's index.
+            for (int attempt = 0; attempt < 16; attempt++) {
+                UploadSessionRecord current = uploadSessionRepository.findByIdAndOwner(sessionId, ownerId)
+                        .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Upload session not found"));
+                if (!"ACTIVE".equals(current.status())) {
+                    throw new ApiException(HttpStatus.CONFLICT, "Upload session is no longer active");
+                }
+                Set<Integer> uploaded = parseChunks(current.uploadedChunks());
+                if (uploaded.contains(index)) {
+                    return uploaded;
+                }
+                uploaded.add(index);
+                String serialized = uploaded.stream().sorted().map(String::valueOf).collect(Collectors.joining(","));
+                int updated = uploadSessionRepository.updateUploadedChunksIfActive(
+                        sessionId, ownerId, current.uploadedChunks(), serialized
+                );
+                if (updated == 1) {
+                    return uploaded;
+                }
+            }
+            throw new ApiException(HttpStatus.CONFLICT, "Concurrent chunk update conflict; please retry");
         } catch (IOException e) {
             throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to store upload chunk");
         }
@@ -299,6 +363,11 @@ public class FileService {
     public FileItemRecord completeChunkedUpload(String ownerId, String storageUuid, String email, String sessionId, String ip) {
         UploadSessionRecord session = uploadSessionRepository.findByIdAndOwner(sessionId, ownerId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Upload session not found"));
+        if ("COMPLETED".equals(session.status())) {
+            // Idempotent replay: return the already-completed file metadata for this sessionId.
+            return fileItemRepository.findByIdAndOwner(sessionId, ownerId)
+                    .orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Upload session already completed"));
+        }
         if (!"ACTIVE".equals(session.status())) {
             throw new ApiException(HttpStatus.CONFLICT, "Upload session already completed or expired");
         }
@@ -309,7 +378,8 @@ public class FileService {
                     "Missing chunks: uploaded " + uploaded.size() + " of " + session.totalChunks());
         }
 
-        String fileId = UUID.randomUUID().toString();
+        // Reuse sessionId as fileId so replayed /complete requests resolve deterministically without schema changes.
+        String fileId = sessionId;
         String ext = storagePathService.extractSafeExtension(session.fileName());
         String relPath = "files/" + fileId + ext;
 
@@ -320,10 +390,20 @@ public class FileService {
         boolean quotaReserved = false;
         long reservedBytes = 0L;
         boolean completed = false;
-        boolean shouldCleanupSession = false;
+        boolean claimedSession = false;
 
-        try (ConcurrencyControlService.UploadPermit ignored = concurrencyControlService.acquireUploadPermit()) {
-            shouldCleanupSession = true;
+        try (ConcurrencyControlService.UploadPermit permit = concurrencyControlService.acquireUploadPermit()) {
+            // Atomically claim ACTIVE -> COMPLETING so concurrent /complete requests cannot race.
+            if (uploadSessionRepository.claimForCompletion(sessionId, ownerId) != 1) {
+                UploadSessionRecord latest = uploadSessionRepository.findByIdAndOwner(sessionId, ownerId).orElse(null);
+                if (latest != null && "COMPLETED".equals(latest.status())) {
+                    return fileItemRepository.findByIdAndOwner(sessionId, ownerId)
+                            .orElseThrow(() -> new ApiException(HttpStatus.CONFLICT, "Upload session already completed"));
+                }
+                throw new ApiException(HttpStatus.CONFLICT, "Upload session is already completing, completed, or expired");
+            }
+            claimedSession = true;
+            long lastLeaseRenewMs = System.currentTimeMillis();
             storagePathService.provisionUserRoot(storageUuid);
             Files.createDirectories(storagePathService.getTempDir());
 
@@ -342,6 +422,13 @@ public class FileService {
 
             try (OutputStream out = Files.newOutputStream(stagingFile)) {
                 for (int i = 0; i < session.totalChunks(); i++) {
+                    long nowMs = System.currentTimeMillis();
+                    if (nowMs - lastLeaseRenewMs >= 30_000L) {
+                        if (uploadSessionRepository.renewCompletionLease(sessionId, ownerId) != 1) {
+                            throw new ApiException(HttpStatus.CONFLICT, "Upload session lease lost during assembly");
+                        }
+                        lastLeaseRenewMs = nowMs;
+                    }
                     Path part = chunkDir.resolve("chunk_" + i + ".part");
                     try (InputStream in = Files.newInputStream(part)) {
                         int read;
@@ -404,7 +491,7 @@ public class FileService {
             );
 
             fileItemRepository.insert(record);
-            uploadSessionRepository.updateStatus(sessionId, "COMPLETED");
+            uploadSessionRepository.updateStatusIfCurrent(sessionId, "COMPLETING", "COMPLETED");
             completed = true;
             if (wantsThumb) {
                 thumbnailService.submitThumbnailJob(fileId, storageUuid, relPath);
@@ -420,21 +507,23 @@ public class FileService {
             if (stagingFile != null && !movedToTarget) {
                 try {
                     Files.deleteIfExists(stagingFile);
-                } catch (IOException ignored) {
+                } catch (IOException stagingCleanupEx) {
+                    log.debug("Failed to delete staging file {}", stagingFile, stagingCleanupEx);
                 }
             }
             if (target != null && movedToTarget && !completed) {
                 try {
                     Files.deleteIfExists(target);
-                } catch (IOException ignored) {
+                } catch (IOException targetCleanupEx) {
+                    log.debug("Failed to delete rolled-back assembled file {}", target, targetCleanupEx);
                 }
             }
             if (quotaReserved && !completed) {
                 userRepository.releaseQuota(ownerId, reservedBytes);
             }
-            if (shouldCleanupSession) {
+            if (claimedSession) {
                 if (!completed) {
-                    uploadSessionRepository.updateStatus(sessionId, "FAILED");
+                    uploadSessionRepository.updateStatusIfCurrent(sessionId, "COMPLETING", "FAILED");
                 }
                 cleanupChunkDirectory(chunkDir, session.totalChunks());
             }
@@ -545,31 +634,82 @@ public class FileService {
             fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
             return;
         }
-        if (item.thumbnailRelPath() != null) {
-            Path thumbPath = storagePathService.resolveUserFile(storageUuid, item.thumbnailRelPath());
-            try {
-                Files.deleteIfExists(thumbPath);
-            } catch (IOException e) {
-                log.error("Failed to delete thumbnail {} for file {} (owner {})", thumbPath, item.id(), ownerId, e);
-                throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
-                        "Failed to delete file thumbnail from disk; please retry");
+
+        // Quarantine disk artifacts first so a failed DB delete can roll them back without stranding state.
+        Path quarantineDir = storagePathService.getTempDir().resolve("delete-quarantine");
+        Path filePath = item.storageRelPath() != null
+                ? storagePathService.resolveUserFile(storageUuid, item.storageRelPath())
+                : null;
+        Path thumbPath = item.thumbnailRelPath() != null
+                ? storagePathService.resolveUserFile(storageUuid, item.thumbnailRelPath())
+                : null;
+        Path quarantinedFile = null;
+        Path quarantinedThumb = null;
+        boolean dbDeleted = false;
+
+        try {
+            if (thumbPath != null && Files.exists(thumbPath)) {
+                Files.createDirectories(quarantineDir);
+                quarantinedThumb = quarantineDir.resolve(item.id() + ".thumb.del");
+                moveReplacing(thumbPath, quarantinedThumb);
+            }
+            if (filePath != null && Files.exists(filePath)) {
+                Files.createDirectories(quarantineDir);
+                quarantinedFile = quarantineDir.resolve(item.id() + ".file.del");
+                moveReplacing(filePath, quarantinedFile);
+            }
+
+            int deleted = fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
+            dbDeleted = true;
+            if (deleted == 1) {
+                userRepository.releaseQuota(ownerId, item.sizeBytes());
+            } else {
+                log.debug("File {} (owner {}) was already deleted concurrently; skipping quota release", item.id(), ownerId);
+            }
+        } catch (IOException e) {
+            log.error("Failed to quarantine stored artifacts for file {} (owner {})", item.id(), ownerId, e);
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
+                    "Failed to delete stored file from disk; please retry");
+        } finally {
+            if (!dbDeleted) {
+                restoreQuarantinedQuietly(quarantinedFile, filePath);
+                restoreQuarantinedQuietly(quarantinedThumb, thumbPath);
+            } else {
+                purgeQuarantinedQuietly(quarantinedFile, item.id());
+                purgeQuarantinedQuietly(quarantinedThumb, item.id());
             }
         }
-        if (item.storageRelPath() != null) {
-            Path filePath = storagePathService.resolveUserFile(storageUuid, item.storageRelPath());
-            try {
-                Files.deleteIfExists(filePath);
-            } catch (IOException e) {
-                log.error("Failed to delete stored file {} for file {} (owner {})", filePath, item.id(), ownerId, e);
-                throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
-                        "Failed to delete stored file from disk; please retry");
-            }
+    }
+
+    private void moveReplacing(Path source, Path destination) throws IOException {
+        try {
+            Files.move(source, destination, StandardCopyOption.ATOMIC_MOVE, StandardCopyOption.REPLACE_EXISTING);
+        } catch (AtomicMoveNotSupportedException ex) {
+            Files.move(source, destination, StandardCopyOption.REPLACE_EXISTING);
         }
-        int deleted = fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
-        if (deleted == 1) {
-            userRepository.releaseQuota(ownerId, item.sizeBytes());
-        } else {
-            log.debug("File {} (owner {}) was already deleted concurrently; skipping quota release", item.id(), ownerId);
+    }
+
+    private void restoreQuarantinedQuietly(Path quarantined, Path original) {
+        if (quarantined == null || original == null || !Files.exists(quarantined)) {
+            return;
+        }
+        try {
+            Files.createDirectories(original.getParent());
+            moveReplacing(quarantined, original);
+        } catch (IOException restoreEx) {
+            log.error("Failed to restore quarantined artifact {} back to {}", quarantined, original, restoreEx);
+        }
+    }
+
+    private void purgeQuarantinedQuietly(Path quarantined, String fileId) {
+        if (quarantined == null) {
+            return;
+        }
+        try {
+            Files.deleteIfExists(quarantined);
+        } catch (IOException purgeEx) {
+            log.warn("Deleted DB record for file {} but failed to purge quarantined artifact {}; remove during cleanup",
+                    fileId, quarantined, purgeEx);
         }
     }
 

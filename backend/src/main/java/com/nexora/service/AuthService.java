@@ -163,13 +163,23 @@ public class AuthService {
         return issueTokensAndCookies(freshUser, response, true);
     }
 
+    @Transactional
     public void logout(String bodyRefreshToken, HttpServletRequest request, HttpServletResponse response) {
         String rawRefresh = (bodyRefreshToken != null && !bodyRefreshToken.isBlank())
                 ? bodyRefreshToken.trim()
                 : extractCookie(request, JwtAuthenticationFilter.REFRESH_COOKIE_NAME);
 
         if (rawRefresh != null && !rawRefresh.isBlank()) {
-            refreshTokenRepository.revokeByHash(jwtService.hashToken(rawRefresh));
+            String tokenHash = jwtService.hashToken(rawRefresh);
+            // Revoke the user's refresh-token family and bump token_version so a racing
+            // refresh cannot leave a valid rotated session active after logout.
+            refreshTokenRepository.findByHash(tokenHash).ifPresentOrElse(
+                    row -> {
+                        userRepository.incrementTokenVersion(row.userId());
+                        refreshTokenRepository.revokeAllForUser(row.userId());
+                    },
+                    () -> refreshTokenRepository.revokeByHash(tokenHash)
+            );
         }
 
         clearCookie(response, JwtAuthenticationFilter.ACCESS_COOKIE_NAME);

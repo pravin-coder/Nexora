@@ -1,35 +1,27 @@
-# Nexora Full Security and Bug Review
+# Nexora Security and Reliability Review
 
 Review date: 2027-01-01
+
+## Scope and validation
+
+Static workflow review covered the website, Windows/Linux desktop, Android app, backend/API, restore script, and upload lifecycle. This was not an exhaustive runtime penetration test.
+
+`bash -n` checks for scripts, JSON parsing, Maven XML parsing, and `git diff --check` passed. Java/Maven, Node/npm, Rust/Cargo, and Docker are unavailable, so application builds, automated tests, and platform runtime tests were not run.
 
 ## Findings
 
 | # | Severity | File | Lines | Vulnerability | Confidence |
 |---|----------|------|-------|---------------|------------|
-| 1 | 🟡 MEDIUM | [AuthService.java](backend/src/main/java/com/nexora/service/AuthService.java#L185), [AdminController.java](backend/src/main/java/com/nexora/controller/AdminController.java#L143) | `AuthService.java:185-208, 223-249`; `AdminController.java:143-164, 175-186` | A self-service password change can race an administrator disabling the account or resetting its password. The self-service flow verifies an earlier password/account state, then updates credentials and issues tokens without a conditional check that the account is still enabled and unchanged. It can overwrite an admin reset or leave a refresh token issued after disable/revocation. | 8/10 |
-| 2 | 🟡 MEDIUM | [api.ts](web/src/lib/api.ts#L117) | 117-178, 368-369 | Resumable upload identity for large files is based on up to sixteen sampled 64-KiB windows, not the entire content. Two same-sized files with matching metadata and sampled windows can reuse a session; already-uploaded chunks from the first file may be combined with chunks from the second. | 8/10 |
+| 1 | 🟠 HIGH | `scripts/restore.sh` | 132-139, 143-147 | If restore fails before the live-volume swap, its exit trap can delete live storage while the backup location is empty. A corrupt archive or staging/permission failure could destroy existing files. | 10/10 |
+| 2 | 🟡 MEDIUM | `web/src/lib/api.ts`, `backend/src/main/java/com/nexora/service/FileService.java` | `api.ts`: 421-463, 511-524; `FileService.java`: 474-476 | If chunked completion succeeds on the server but its response is lost, the client may discard the session mapping and start a new upload. Completion is not idempotent, so this can create a duplicate file. | 9/10 |
+| 3 | 🟡 MEDIUM | `backend/src/main/java/com/nexora/service/UploadCleanupService.java`, `backend/src/main/java/com/nexora/repository/UploadSessionRepository.java` | `UploadCleanupService.java`: 52-68; `UploadSessionRepository.java`: 124-135 | The completion lease is not renewed during assembly. Cleanup can mark a long-running completion failed and delete its chunks once the 15-minute lease expires. | 9/10 |
+| 4 | 🟡 MEDIUM | `web/src/lib/api.ts` | 117-137, 403-421 | Large-file resume identity samples only sixteen 64-KiB windows. A different file with matching metadata and sampled regions can reuse the session; old uploaded chunks are skipped and mixed file contents may be stored. | 8/10 |
 
-### Recommended remediation
+## Recommended remediation
 
-- Make self-service password changes transactional with account disable/reset. Use a conditional update against the expected password hash, token version, and enabled state; issue replacement tokens only if the update succeeds. Add deterministic concurrent tests for password change versus admin disable and reset.
-- For resumable uploads, bind session reuse to a complete content digest or verify each reused chunk against the selected file before skipping it. Keep the tradeoff for hashing large files explicit.
+1. Make restore rollback conditional on a swap having started and on old storage being safely preserved. Stage and validate the archive before changing live volumes.
+2. Make chunked completion idempotent by session ID and retain the client mapping until the server confirms completion or confirms the session is absent.
+3. Use an atomic completion lease or heartbeat, and prevent cleanup from deleting chunks while assembly is active.
+4. Bind resume reuse to a complete content digest or verify each already-uploaded chunk against the selected file before skipping it.
 
-## Changes that appear to address prior findings
-
-- Refresh-token rotation and account disable now use transactional revocation and conditional token insertion; the prior refresh/disable race appears addressed.
-- The upload cleanup variable is initialized, avoiding the previously suspected Java definite-assignment build issue.
-- WebP is no longer advertised as thumbnail-supported without an ImageIO reader.
-- The Linux build instructions export `VITE_API_BASE_URL` for the Tauri rebuild.
-- The Capacitor web build script no longer uses POSIX-only environment assignment.
-- The web sidebar now has a mobile menu instead of permanently consuming narrow-screen width.
-- Missing photo URLs now display an unavailable/error state rather than remaining in a loading shimmer.
-
-These are source-level observations, not verified runtime results.
-
-## Review scope
-
-Static review covered backend authentication, account administration, file and upload flows, web UI, Tauri Linux/Windows packaging, Capacitor Android configuration, and repository scripts/configuration. No iOS or macOS targets are present in this repository.
-
-## Validation limits
-
-Parsed 135 JSON files and `backend/pom.xml`; `bash -n` passed for backup/restore scripts; `git diff --check` passed. Java/javac, Maven, Node.js/npm, Cargo/Rust, and Docker are unavailable, so backend tests/builds, frontend typecheck/build, native installer builds, and device/runtime testing could not be run. The added concurrency test was not executed. This review cannot guarantee the software is bug-free.
+No claim is made that the application is bug-free; runtime and platform testing remain necessary.

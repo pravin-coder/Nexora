@@ -172,6 +172,19 @@ async function computeFileContentFingerprint(file: File): Promise<string> {
   return [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, '0')).join('');
 }
 
+class HttpError extends Error {
+  readonly status: number;
+  constructor(status: number, message: string) {
+    super(message);
+    this.name = 'HttpError';
+    this.status = status;
+  }
+}
+
+function isTerminalSessionStatus(status: number): boolean {
+  return status === 404 || status === 410;
+}
+
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
 
 /**
@@ -194,6 +207,8 @@ export function isNativeShell(): boolean {
 }
 
 let inMemoryAccessToken: string | null = null;
+let authEpoch = 0;
+let inFlightRefresh: Promise<boolean> | null = null;
 
 export function getAccessToken(): string | null {
   if (!isNativeShell()) return null;
@@ -201,6 +216,8 @@ export function getAccessToken(): string | null {
 }
 
 export function setTokens(accessToken: string, refreshToken: string): void {
+  authEpoch += 1;
+  inFlightRefresh = null;
   if (!isNativeShell()) {
     // Web sessions authenticate via HttpOnly/SameSite cookies set by the server.
     inMemoryAccessToken = null;
@@ -214,6 +231,8 @@ export function setTokens(accessToken: string, refreshToken: string): void {
 }
 
 export function clearTokens(): void {
+  authEpoch += 1;
+  inFlightRefresh = null;
   inMemoryAccessToken = null;
   localStorage.removeItem(TOKEN_KEY);
   localStorage.removeItem(REFRESH_KEY);
@@ -264,7 +283,7 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
     if (retryAfter && (res.status === 429 || res.status === 503)) {
       message = `${message} (retry in ${retryAfter}s)`;
     }
-    throw new Error(message);
+    throw new HttpError(res.status, message);
   }
 
   if (res.status === 204) {
@@ -274,24 +293,51 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
 }
 
 async function tryRefresh(): Promise<boolean> {
-  const refreshToken = isNativeShell() ? localStorage.getItem(REFRESH_KEY) : null;
-  try {
-    const res = await fetch(apiUrl('/api/v1/auth/refresh'), {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      credentials: 'include',
-      body: JSON.stringify(refreshToken ? { refreshToken } : {}),
-    });
-    if (!res.ok) {
-      clearTokens();
-      return false;
-    }
-    const data = (await res.json()) as AuthResponse;
-    setTokens(data.accessToken, data.refreshToken);
-    return true;
-  } catch {
-    return false;
+  if (inFlightRefresh) {
+    return inFlightRefresh;
   }
+
+  const refreshEpoch = authEpoch;
+  const native = isNativeShell();
+  const usedRefreshToken = native ? localStorage.getItem(REFRESH_KEY) : null;
+
+  let currentPromise: Promise<boolean>;
+  currentPromise = (async () => {
+    try {
+      const res = await fetch(apiUrl('/api/v1/auth/refresh'), {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        credentials: 'include',
+        body: JSON.stringify(usedRefreshToken ? { refreshToken: usedRefreshToken } : {}),
+      });
+      // Discard result if logout or a newer login superseded this refresh.
+      if (authEpoch !== refreshEpoch) {
+        return false;
+      }
+      if (!res.ok) {
+        const currentRefreshToken = native ? localStorage.getItem(REFRESH_KEY) : null;
+        if (!native || currentRefreshToken === usedRefreshToken) {
+          clearTokens();
+        }
+        return false;
+      }
+      const data = (await res.json()) as AuthResponse;
+      if (authEpoch !== refreshEpoch) {
+        return false;
+      }
+      setTokens(data.accessToken, data.refreshToken);
+      return true;
+    } catch {
+      return false;
+    } finally {
+      if (inFlightRefresh === currentPromise) {
+        inFlightRefresh = null;
+      }
+    }
+  })();
+
+  inFlightRefresh = currentPromise;
+  return currentPromise;
 }
 
 export const api = {
@@ -315,6 +361,8 @@ export const api = {
 
   async logout(): Promise<void> {
     const refreshToken = isNativeShell() ? localStorage.getItem(REFRESH_KEY) : null;
+    // Invalidate any in-flight refresh immediately before sending logout.
+    clearTokens();
     try {
       await request<void>('/api/v1/auth/logout', {
         method: 'POST',
@@ -393,8 +441,10 @@ export const api = {
         } else {
           removeUploadSessionId(fingerprint);
         }
-      } catch {
-        removeUploadSessionId(fingerprint);
+      } catch (err) {
+        if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
+          removeUploadSessionId(fingerprint);
+        }
       }
     }
 
@@ -466,7 +516,11 @@ export const api = {
       removeUploadSessionId(fingerprint);
       return item;
     } catch (err) {
-      removeUploadSessionId(fingerprint);
+      // Only discard the saved session on terminal server errors; keep it on transient
+      // failures (e.g., 503 permit rejection, 429, 500, network) so retries stay idempotent.
+      if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
+        removeUploadSessionId(fingerprint);
+      }
       throw err;
     }
   },

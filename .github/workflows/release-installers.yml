@@ -2,9 +2,18 @@ name: Release Installers
 
 on:
   workflow_dispatch:
+    inputs:
+      api_base_url:
+        description: 'Backend API base URL baked into native installers'
+        required: false
+        default: 'https://homeserver.tail9f57bb.ts.net'
   push:
     tags:
       - 'v*'
+
+env:
+  # Override via workflow_dispatch input or repository variable NEXORA_API_BASE_URL.
+  NEXORA_BUILD_API_BASE_URL: ${{ inputs.api_base_url || vars.NEXORA_API_BASE_URL || 'https://homeserver.tail9f57bb.ts.net' }}
 
 permissions:
   contents: write
@@ -20,7 +29,7 @@ jobs:
           node-version: 22
 
       - name: Install web dependencies
-        run: npm --prefix web ci || npm --prefix web install
+        run: npm --prefix web ci
 
       - name: Typecheck web UI
         run: npm --prefix web run typecheck
@@ -37,7 +46,10 @@ jobs:
     needs: verify-web
     runs-on: ubuntu-24.04
     env:
-      VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
+      VITE_API_BASE_URL: ${{ env.NEXORA_BUILD_API_BASE_URL }}
+      # Optional release signing secrets (set in GitHub repository secrets when distributing publicly):
+      # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -45,7 +57,9 @@ jobs:
         with:
           node-version: 22
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
+        with:
+          toolchain: stable
 
       - name: Install Linux WebKitGTK dependencies
         run: |
@@ -61,13 +75,25 @@ jobs:
 
       - name: Build shared web UI
         run: |
-          npm --prefix web ci || npm --prefix web install
+          npm --prefix web ci
           npm --prefix web run build
+
+      - name: Align Tauri CSP with target API host
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const p = 'desktop-tauri/src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            const origin = new URL(process.env.VITE_API_BASE_URL).origin;
+            cfg.app.security.csp = cfg.app.security.csp.replaceAll('https://homeserver.tail9f57bb.ts.net', origin);
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
+          "
 
       - name: Build Tauri .deb bundle
         working-directory: desktop-tauri
         run: |
-          npm ci || npm install
+          npm ci
           npx tauri build --bundles deb
 
       - uses: actions/upload-artifact@v4
@@ -79,7 +105,10 @@ jobs:
     needs: verify-web
     runs-on: windows-latest
     env:
-      VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
+      VITE_API_BASE_URL: ${{ env.NEXORA_BUILD_API_BASE_URL }}
+      # Optional release signing secrets (set in GitHub repository secrets when distributing publicly):
+      # TAURI_SIGNING_PRIVATE_KEY: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY }}
+      # TAURI_SIGNING_PRIVATE_KEY_PASSWORD: ${{ secrets.TAURI_SIGNING_PRIVATE_KEY_PASSWORD }}
     steps:
       - uses: actions/checkout@v4
 
@@ -87,17 +116,31 @@ jobs:
         with:
           node-version: 22
 
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@e97e2d8cc328f1b50210efc529dca0028893a2d9 # master
+        with:
+          toolchain: stable
 
       - name: Build shared web UI
         run: |
-          npm --prefix web install
+          npm --prefix web ci
           npm --prefix web run build
+
+      - name: Align Tauri CSP with target API host
+        shell: bash
+        run: |
+          node -e "
+            const fs = require('node:fs');
+            const p = 'desktop-tauri/src-tauri/tauri.conf.json';
+            const cfg = JSON.parse(fs.readFileSync(p, 'utf8'));
+            const origin = new URL(process.env.VITE_API_BASE_URL).origin;
+            cfg.app.security.csp = cfg.app.security.csp.replaceAll('https://homeserver.tail9f57bb.ts.net', origin);
+            fs.writeFileSync(p, JSON.stringify(cfg, null, 2) + '\n');
+          "
 
       - name: Build Tauri NSIS .exe and .msi installers
         working-directory: desktop-tauri
         run: |
-          npm install
+          npm ci
           npx tauri build --bundles nsis,msi
 
       - uses: actions/upload-artifact@v4
@@ -124,15 +167,15 @@ jobs:
 
       - name: Build shared web UI
         env:
-          VITE_API_BASE_URL: https://homeserver.tail9f57bb.ts.net
+          VITE_API_BASE_URL: ${{ env.NEXORA_BUILD_API_BASE_URL }}
         run: |
-          npm --prefix web install
+          npm --prefix web ci
           npm --prefix web run build
 
       - name: Sync Capacitor Android project and build debug APK
         working-directory: mobile-capacitor
         run: |
-          npm install
+          npm ci
           if [ ! -d "android" ]; then npx cap add android; fi
           npx cap sync android
           cd android && chmod +x gradlew && ./gradlew assembleDebug

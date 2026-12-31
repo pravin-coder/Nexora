@@ -61,44 +61,104 @@ resolve_backend_owner() {
 NEXORA_OWNER="$(resolve_backend_owner)"
 echo "[nexora-restore] Restoring volume ownership as ${NEXORA_OWNER}..."
 
-echo "[nexora-restore] Restoring SQLite database into ${DB_VOLUME}..."
+echo "[nexora-restore] Restoring SQLite database into ${DB_VOLUME} (staged swap with rollback)..."
 docker run --rm \
   -e "NEXORA_OWNER=${NEXORA_OWNER}" \
   -v "${DB_VOLUME}:/data/db" \
   -v "${BACKUP_DIR_PATH}:/backup:ro" \
   alpine:3.20 \
   sh -c '
-    set -e
-    rm -f /data/db/nexora.db /data/db/nexora.db-wal /data/db/nexora.db-shm
-    cp /backup/nexora.db /data/db/nexora.db
+    set -eu
+    STAGE="/data/db/.restore-stage-$$"
+    PREV="/data/db/.restore-prev-$$"
+    SWAP_STARTED=0
+    mkdir -p "${STAGE}" "${PREV}"
+
+    rollback() {
+      code=$?
+      if [ "${code}" -ne 0 ] && [ "${SWAP_STARTED}" -eq 1 ] && [ -d "${PREV}" ]; then
+        echo "[nexora-restore] Rolling back SQLite volume..." >&2
+        for f in nexora.db nexora.db-wal nexora.db-shm; do
+          if [ -f "${PREV}/${f}" ]; then
+            rm -f "/data/db/${f}"
+            mv "${PREV}/${f}" "/data/db/${f}"
+          fi
+        done
+      fi
+      rm -rf "${STAGE}" "${PREV}"
+    }
+    trap rollback EXIT
+
+    # Stage and verify backup files before touching live DB.
+    cp /backup/nexora.db "${STAGE}/nexora.db"
+    test -s "${STAGE}/nexora.db"
     for suffix in -wal -shm; do
       if [ -f "/backup/nexora.db${suffix}" ]; then
-        cp "/backup/nexora.db${suffix}" "/data/db/nexora.db${suffix}"
+        cp "/backup/nexora.db${suffix}" "${STAGE}/nexora.db${suffix}"
       fi
     done
-    chown -R "${NEXORA_OWNER}" /data/db
-    chmod 750 /data/db
-    chmod 640 /data/db/nexora.db
+    chown -R "${NEXORA_OWNER}" "${STAGE}"
+    chmod 640 "${STAGE}/nexora.db"
     for suffix in -wal -shm; do
-      if [ -f "/data/db/nexora.db${suffix}" ]; then
-        chmod 640 "/data/db/nexora.db${suffix}"
+      [ -f "${STAGE}/nexora.db${suffix}" ] && chmod 640 "${STAGE}/nexora.db${suffix}"
+    done
+
+    # Move live files aside, then swap staged files in.
+    SWAP_STARTED=1
+    for f in nexora.db nexora.db-wal nexora.db-shm; do
+      if [ -f "/data/db/${f}" ]; then
+        mv "/data/db/${f}" "${PREV}/${f}"
       fi
     done
+    for f in nexora.db nexora.db-wal nexora.db-shm; do
+      if [ -f "${STAGE}/${f}" ]; then
+        mv "${STAGE}/${f}" "/data/db/${f}"
+      fi
+    done
+    chown "${NEXORA_OWNER}" /data/db
+    chmod 750 /data/db
   '
 
-echo "[nexora-restore] Restoring storage files into ${STORAGE_VOLUME}..."
+echo "[nexora-restore] Restoring storage files into ${STORAGE_VOLUME} (staged swap with rollback)..."
 docker run --rm \
   -e "NEXORA_OWNER=${NEXORA_OWNER}" \
   -v "${STORAGE_VOLUME}:/data/storage" \
   -v "${BACKUP_DIR_PATH}:/backup:ro" \
   alpine:3.20 \
   sh -c '
-    set -e
-    find /data/storage -mindepth 1 -delete
-    tar -xzf /backup/storage.tar.gz -C /data/storage
-    chown -R "${NEXORA_OWNER}" /data/storage
-    find /data/storage -type d -exec chmod 750 {} +
-    find /data/storage -type f -exec chmod 640 {} +
+    set -eu
+    STAGE="/data/storage/.restore-stage-$$"
+    PREV="/data/storage/.restore-prev-$$"
+    SWAP_STARTED=0
+    mkdir -p "${STAGE}" "${PREV}"
+
+    rollback() {
+      code=$?
+      if [ "${code}" -ne 0 ] && [ "${SWAP_STARTED}" -eq 1 ] && [ -d "${PREV}" ]; then
+        if [ -n "$(ls -A "${PREV}" 2>/dev/null)" ]; then
+          echo "[nexora-restore] Rolling back storage volume..." >&2
+          find /data/storage -mindepth 1 -maxdepth 1 ! -name ".restore-prev-$$" ! -name ".restore-stage-$$" -exec rm -rf {} +
+          find "${PREV}" -mindepth 1 -maxdepth 1 -exec mv {} /data/storage/ \;
+        else
+          echo "[nexora-restore] WARNING: Swap started but backup directory is empty; leaving live storage intact for inspection." >&2
+        fi
+      fi
+      rm -rf "${STAGE}" "${PREV}"
+    }
+    trap rollback EXIT
+
+    # Extract archive into staging directory and apply ownership/permissions first.
+    tar -xzf /backup/storage.tar.gz -C "${STAGE}"
+    chown -R "${NEXORA_OWNER}" "${STAGE}"
+    find "${STAGE}" -type d -exec chmod 750 {} +
+    find "${STAGE}" -type f -exec chmod 640 {} +
+
+    # Move live entries aside, then move staged entries into place.
+    SWAP_STARTED=1
+    find /data/storage -mindepth 1 -maxdepth 1 ! -name ".restore-stage-$$" ! -name ".restore-prev-$$" -exec mv {} "${PREV}/" \;
+    find "${STAGE}" -mindepth 1 -maxdepth 1 -exec mv {} /data/storage/ \;
+    chown "${NEXORA_OWNER}" /data/storage
+    chmod 750 /data/storage
   '
 
 echo "[nexora-restore] Starting Nexora containers..."

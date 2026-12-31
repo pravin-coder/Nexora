@@ -64,6 +64,13 @@ public class UploadController {
             @PathVariable int index,
             HttpServletRequest request
     ) throws IOException {
+        long contentLength = request.getContentLengthLong();
+        if (contentLength > properties.getUploadChunkSizeBytes()) {
+            throw new com.nexora.exception.ApiException(
+                    HttpStatus.PAYLOAD_TOO_LARGE,
+                    "Chunk exceeds maximum allowed size of " + properties.getUploadChunkSizeBytes() + " bytes"
+            );
+        }
         Set<Integer> uploaded = fileService.saveChunk(
                 principal.userId(), sessionId, index, request.getInputStream()
         );

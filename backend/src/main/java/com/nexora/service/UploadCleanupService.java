@@ -9,6 +9,7 @@ import org.springframework.stereotype.Service;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.time.Duration;
 import java.time.Instant;
 import java.util.Comparator;
 import java.util.Set;
@@ -47,8 +48,12 @@ public class UploadCleanupService {
     }
 
     public CleanupReport cleanupExpiredAndOrphanedChunks() {
-        int expired = uploadSessionRepository.markExpiredSessions(Instant.now());
-        Set<String> activeIds = uploadSessionRepository.findActiveSessionIds();
+        Instant now = Instant.now();
+        // Keep COMPLETING assemblies alive for a 15-minute lease window before treating them as crashed.
+        Instant completingLeaseCutoff = now.minus(Duration.ofMinutes(15));
+        int expired = uploadSessionRepository.markExpiredSessions(now);
+        int staleCompleting = uploadSessionRepository.markStaleCompletingSessionsFailed(completingLeaseCutoff);
+        Set<String> inFlightIds = uploadSessionRepository.findActiveSessionIds();
 
         Path chunksRoot = storagePathService.getTempDir().resolve("chunks").normalize();
         int removed = 0;
@@ -59,7 +64,7 @@ public class UploadCleanupService {
                         continue;
                     }
                     String dirName = entry.getFileName().toString();
-                    if (!activeIds.contains(dirName)) {
+                    if (!inFlightIds.contains(dirName)) {
                         deleteDirectoryRecursively(entry);
                         removed++;
                     }
@@ -68,7 +73,7 @@ public class UploadCleanupService {
                 log.warn("Failed to scan chunk cleanup directory {}: {}", chunksRoot, ex.getMessage());
             }
         }
-        return new CleanupReport(expired, removed);
+        return new CleanupReport(expired + staleCompleting, removed);
     }
 
     private void deleteDirectoryRecursively(Path dir) {
