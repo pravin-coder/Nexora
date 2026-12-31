@@ -8,11 +8,14 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReader;
+import javax.imageio.stream.ImageInputStream;
 import java.awt.*;
 import java.awt.image.BufferedImage;
 import java.io.IOException;
 import java.nio.file.Files;
 import java.nio.file.Path;
+import java.util.Iterator;
 import java.util.concurrent.ArrayBlockingQueue;
 import java.util.concurrent.RejectedExecutionException;
 import java.util.concurrent.ThreadPoolExecutor;
@@ -23,6 +26,8 @@ import java.util.concurrent.atomic.AtomicLong;
 @Service
 public class ThumbnailService {
     private static final Logger log = LoggerFactory.getLogger(ThumbnailService.class);
+    private static final int MAX_SOURCE_DIMENSION = 16_384;
+    private static final long MAX_SOURCE_PIXELS = 40_000_000L;
 
     private final NexoraProperties properties;
     private final StoragePathService storagePathService;
@@ -61,11 +66,11 @@ public class ThumbnailService {
 
     public boolean supportsThumbnail(String mimeType) {
         if (mimeType == null) return false;
+        // Standard JDK ImageIO supports JPEG, PNG, GIF, and BMP (not WebP without an external reader plugin).
         return mimeType.equals("image/jpeg")
                 || mimeType.equals("image/png")
                 || mimeType.equals("image/gif")
-                || mimeType.equals("image/bmp")
-                || mimeType.equals("image/webp");
+                || mimeType.equals("image/bmp");
     }
 
     public boolean submitThumbnailJob(String fileId, String storageUuid, String sourceRelPath) {
@@ -90,7 +95,33 @@ public class ThumbnailService {
                 return;
             }
 
-            BufferedImage original = ImageIO.read(source.toFile());
+            BufferedImage original = null;
+            try (ImageInputStream iis = ImageIO.createImageInputStream(source.toFile())) {
+                if (iis != null) {
+                    Iterator<ImageReader> readers = ImageIO.getImageReaders(iis);
+                    if (readers.hasNext()) {
+                        ImageReader reader = readers.next();
+                        try {
+                            reader.setInput(iis, true, true);
+                            int sourceW = reader.getWidth(0);
+                            int sourceH = reader.getHeight(0);
+                            if (sourceW <= 0 || sourceH <= 0
+                                    || sourceW > MAX_SOURCE_DIMENSION
+                                    || sourceH > MAX_SOURCE_DIMENSION
+                                    || (long) sourceW * (long) sourceH > MAX_SOURCE_PIXELS) {
+                                log.warn("Skipping thumbnail for file {}: image dimensions {}x{} exceed safe limits",
+                                        fileId, sourceW, sourceH);
+                                fileItemRepository.updateThumbnail(fileId, null, "FAILED");
+                                failedCount.incrementAndGet();
+                                return;
+                            }
+                            original = reader.read(0);
+                        } finally {
+                            reader.dispose();
+                        }
+                    }
+                }
+            }
             if (original == null) {
                 fileItemRepository.updateThumbnail(fileId, null, "FAILED");
                 failedCount.incrementAndGet();

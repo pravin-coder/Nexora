@@ -3,7 +3,7 @@
   "private": true,
   "version": "1.0.0",
   "scripts": {
-    "build:web": "VITE_API_BASE_URL=https://homeserver.tail9f57bb.ts.net npm --prefix ../web run build",
+    "build:web": "node -e \"require('node:child_process').execSync('npm --prefix ../web run build', { stdio: 'inherit', env: { ...process.env, VITE_API_BASE_URL: process.env.VITE_API_BASE_URL || 'https://homeserver.tail9f57bb.ts.net' } })\"",
     "cap:add:android": "npx cap add android",
     "cap:sync": "npx cap sync android",
     "cap:open": "npx cap open android"

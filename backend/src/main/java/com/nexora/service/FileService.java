@@ -141,7 +141,7 @@ public class FileService {
             storagePathService.provisionUserRoot(storageUuid);
             Path tempFile = Files.createTempFile(storagePathService.getTempDir(), "nx-up-", ".tmp");
             String sha256;
-            long written;
+            long written = 0L;
             boolean quotaReserved = false;
             boolean persisted = false;
             Path target = storagePathService.resolveUserFile(storageUuid, relPath);
@@ -198,7 +198,10 @@ public class FileService {
                         sanitizedName + " (" + written + " bytes)", ip);
                 return record;
             } finally {
-                Files.deleteIfExists(tempFile);
+                try {
+                    Files.deleteIfExists(tempFile);
+                } catch (IOException ignored) {
+                }
                 if (!persisted && quotaReserved) {
                     userRepository.releaseQuota(ownerId, written);
                     try {
@@ -562,8 +565,12 @@ public class FileService {
                         "Failed to delete stored file from disk; please retry");
             }
         }
-        fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
-        userRepository.adjustUsedBytes(ownerId, -item.sizeBytes());
+        int deleted = fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
+        if (deleted == 1) {
+            userRepository.releaseQuota(ownerId, item.sizeBytes());
+        } else {
+            log.debug("File {} (owner {}) was already deleted concurrently; skipping quota release", item.id(), ownerId);
+        }
     }
 
     public FileItemRecord restoreItem(String ownerId, String email, String fileId, String ip) {

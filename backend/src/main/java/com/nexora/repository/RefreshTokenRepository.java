@@ -26,6 +26,31 @@ public class RefreshTokenRepository {
         );
     }
 
+    /**
+     * Atomically inserts a rotated refresh token only if the account is still enabled
+     * and its token_version matches the version read before rotation.
+     */
+    public int insertIfEnabledAndTokenVersion(
+            String id,
+            String userId,
+            String tokenHash,
+            Instant expiresAt,
+            int expectedTokenVersion
+    ) {
+        return jdbc.update("""
+                INSERT INTO refresh_tokens (id, user_id, token_hash, expires_at, revoked, created_at)
+                SELECT ?, id, ?, ?, 0, ?
+                FROM users
+                WHERE id = ? AND enabled = 1 AND token_version = ?
+                """,
+                id, tokenHash, expiresAt.toString(), Instant.now().toString(), userId, expectedTokenVersion
+        );
+    }
+
+    public int revokeIfActive(String id) {
+        return jdbc.update("UPDATE refresh_tokens SET revoked = 1 WHERE id = ? AND revoked = 0", id);
+    }
+
     public Optional<RefreshTokenRow> findByHash(String tokenHash) {
         List<RefreshTokenRow> rows = jdbc.query(
                 "SELECT id, user_id, token_hash, expires_at, revoked FROM refresh_tokens WHERE token_hash = ?",

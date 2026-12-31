@@ -23,6 +23,7 @@ import org.springframework.http.ResponseEntity;
 import org.springframework.security.access.prepost.PreAuthorize;
 import org.springframework.security.core.annotation.AuthenticationPrincipal;
 import org.springframework.security.crypto.password.PasswordEncoder;
+import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
 import java.io.IOException;
@@ -139,6 +140,7 @@ public class AdminController {
                 .toList();
     }
 
+    @Transactional
     @PatchMapping("/users/{id}")
     public AuthService.UserProfileDto updateUser(
             @AuthenticationPrincipal NexoraPrincipal admin,
@@ -169,6 +171,7 @@ public class AdminController {
         return authService.toProfile(userRepository.findById(id).orElseThrow());
     }
 
+    @Transactional
     @PostMapping("/users/{id}/reset-password")
     public ResponseEntity<Void> resetPassword(
             @AuthenticationPrincipal NexoraPrincipal admin,

@@ -16,6 +16,7 @@ import org.springframework.http.HttpStatus;
 import org.springframework.http.ResponseCookie;
 import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
 
 import java.time.Duration;
 import java.time.Instant;
@@ -112,10 +113,14 @@ public class AuthService {
             throw new ApiException(HttpStatus.FORBIDDEN, "This account has been disabled by an administrator");
         }
 
+        // Persist refresh token conditionally on enabled=1 and matching token_version
+        // so a concurrent admin disable/reset cannot be bypassed during password verification.
+        AuthResult result = issueTokensAndCookies(user, response, true);
         auditLogRepository.log(user.id(), user.email(), "USER_LOGIN", "USER", user.id(), "Signed in", ip);
-        return issueTokensAndCookies(user, response);
+        return result;
     }
 
+    @Transactional
     public AuthResult refresh(String bodyRefreshToken, HttpServletRequest request, HttpServletResponse response) {
         String rawRefresh = (bodyRefreshToken != null && !bodyRefreshToken.isBlank())
                 ? bodyRefreshToken.trim()
@@ -140,8 +145,22 @@ public class AuthService {
             throw new ApiException(HttpStatus.FORBIDDEN, "Account disabled");
         }
 
-        refreshTokenRepository.revokeById(row.id());
-        return issueTokensAndCookies(user, response);
+        // Atomically consume the refresh token so concurrent replays or admin revocations cannot both succeed.
+        if (refreshTokenRepository.revokeIfActive(row.id()) != 1) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Refresh token expired or revoked");
+        }
+
+        // Re-verify account status and token_version right before issuing a rotated token.
+        UserRecord freshUser = userRepository.findById(row.userId())
+                .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Account not found"));
+        if (!freshUser.enabled()) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "Account disabled");
+        }
+        if (freshUser.tokenVersion() != user.tokenVersion()) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Session revoked");
+        }
+
+        return issueTokensAndCookies(freshUser, response, true);
     }
 
     public void logout(String bodyRefreshToken, HttpServletRequest request, HttpServletResponse response) {
@@ -166,6 +185,7 @@ public class AuthService {
                 "Revoked all refresh tokens and incremented token_version", ip);
     }
 
+    @Transactional
     public AuthResult changePassword(
             String userId,
             String currentPassword,
@@ -175,20 +195,39 @@ public class AuthService {
     ) {
         UserRecord user = userRepository.findById(userId)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Account not found"));
+        if (!user.enabled()) {
+            throw new ApiException(HttpStatus.FORBIDDEN, "Account disabled");
+        }
         if (!passwordEncoder.matches(currentPassword, user.passwordHash())) {
             throw new ApiException(HttpStatus.UNAUTHORIZED, "Current password is incorrect");
         }
         if (currentPassword.equals(newPassword)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "New password must differ from current password");
         }
-        userRepository.updatePasswordHash(userId, passwordEncoder.encode(newPassword));
-        userRepository.incrementTokenVersion(userId);
+
+        String encodedNewPassword = passwordEncoder.encode(newPassword);
+        int updatedRows = userRepository.updatePasswordIfEnabledAndMatches(
+                userId,
+                user.passwordHash(),
+                user.tokenVersion(),
+                encodedNewPassword
+        );
+        if (updatedRows != 1) {
+            throw new ApiException(
+                    HttpStatus.CONFLICT,
+                    "Account status or password changed concurrently; please sign in again"
+            );
+        }
+
         refreshTokenRepository.revokeAllForUser(userId);
         UserRecord updated = userRepository.findById(userId)
                 .orElseThrow(() -> new ApiException(HttpStatus.UNAUTHORIZED, "Account not found"));
+        if (!updated.enabled() || updated.tokenVersion() != user.tokenVersion() + 1) {
+            throw new ApiException(HttpStatus.UNAUTHORIZED, "Session revoked or account disabled");
+        }
         auditLogRepository.log(userId, user.email(), "USER_PASSWORD_CHANGE", "USER", userId,
                 "Password changed, token_version incremented, and prior sessions revoked", ip);
-        return issueTokensAndCookies(updated, response);
+        return issueTokensAndCookies(updated, response, true);
     }
 
     public UserProfileDto toProfile(UserRecord user) {
@@ -205,18 +244,35 @@ public class AuthService {
     }
 
     private AuthResult issueTokensAndCookies(UserRecord user, HttpServletResponse response) {
+        return issueTokensAndCookies(user, response, false);
+    }
+
+    private AuthResult issueTokensAndCookies(UserRecord user, HttpServletResponse response, boolean requireEnabledAndVersion) {
         String accessToken = jwtService.generateAccessToken(
                 user.id(), user.email(), user.role(), user.storageUuid(), user.tokenVersion()
         );
         String refreshToken = jwtService.generateOpaqueRefreshToken();
         String refreshHash = jwtService.hashToken(refreshToken);
 
-        refreshTokenRepository.insert(
-                UUID.randomUUID().toString(),
-                user.id(),
-                refreshHash,
-                jwtService.refreshExpiresAt()
-        );
+        if (requireEnabledAndVersion) {
+            int inserted = refreshTokenRepository.insertIfEnabledAndTokenVersion(
+                    UUID.randomUUID().toString(),
+                    user.id(),
+                    refreshHash,
+                    jwtService.refreshExpiresAt(),
+                    user.tokenVersion()
+            );
+            if (inserted != 1) {
+                throw new ApiException(HttpStatus.UNAUTHORIZED, "Session revoked or account disabled");
+            }
+        } else {
+            refreshTokenRepository.insert(
+                    UUID.randomUUID().toString(),
+                    user.id(),
+                    refreshHash,
+                    jwtService.refreshExpiresAt()
+            );
+        }
 
         setCookie(response, JwtAuthenticationFilter.ACCESS_COOKIE_NAME, accessToken,
                 Duration.ofSeconds(jwtService.accessTtlSeconds()));

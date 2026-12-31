@@ -124,6 +124,25 @@ public class UserRepository {
         );
     }
 
+    /**
+     * Atomically updates the password hash and increments token_version only when the
+     * account is still enabled and both password_hash and token_version match the snapshot.
+     */
+    public int updatePasswordIfEnabledAndMatches(
+            String userId,
+            String expectedPasswordHash,
+            int expectedTokenVersion,
+            String newPasswordHash
+    ) {
+        return jdbc.update("""
+                UPDATE users
+                SET password_hash = ?, token_version = token_version + 1, updated_at = ?
+                WHERE id = ? AND enabled = 1 AND password_hash = ? AND token_version = ?
+                """,
+                newPasswordHash, Instant.now().toString(), userId, expectedPasswordHash, expectedTokenVersion
+        );
+    }
+
     public void incrementTokenVersion(String userId) {
         jdbc.update(
                 "UPDATE users SET token_version = token_version + 1, updated_at = ? WHERE id = ?",

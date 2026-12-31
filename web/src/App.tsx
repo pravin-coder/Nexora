@@ -1,6 +1,6 @@
 import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
-import { Cloud, HardDrive, Image as ImageIcon, LogOut, Shield, Trash2 } from 'lucide-react';
+import { Cloud, HardDrive, Image as ImageIcon, LogOut, Menu, Shield, Trash2, X } from 'lucide-react';
 import { api, formatBytes, type UserProfile } from './lib/api';
 import { AuthScreen } from './components/AuthScreen';
 import { DriveView } from './components/DriveView';
@@ -12,6 +12,7 @@ type Tab = 'drive' | 'photos' | 'trash' | 'admin';
 export default function App() {
   const queryClient = useQueryClient();
   const [tab, setTab] = useState<Tab>('drive');
+  const [sidebarOpen, setSidebarOpen] = useState(false);
   const [localUser, setLocalUser] = useState<UserProfile | null>(null);
 
   const { data: fetchedUser, isLoading } = useQuery({
@@ -51,45 +52,90 @@ export default function App() {
     return <AuthScreen onAuthenticated={(u) => setLocalUser(u)} />;
   }
 
+  const selectTab = (next: Tab) => {
+    setTab(next);
+    setSidebarOpen(false);
+  };
+
   const usedPct = user.quotaBytes > 0 ? Math.min(100, Math.round((user.usedBytes / user.quotaBytes) * 100)) : 0;
 
   return (
-    <div className="h-screen flex bg-slate-950 text-slate-100 overflow-hidden">
+    <div className="h-screen flex flex-col md:flex-row bg-slate-950 text-slate-100 overflow-hidden">
+      {/* Mobile Header */}
+      <header className="md:hidden flex items-center justify-between px-4 py-3 border-b border-slate-800 bg-slate-900/70 shrink-0">
+        <button
+          type="button"
+          onClick={() => setSidebarOpen(true)}
+          className="rounded-lg p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white"
+          aria-label="Open navigation menu"
+        >
+          <Menu className="h-5 w-5" />
+        </button>
+        <div className="flex items-center gap-2">
+          <Cloud className="h-5 w-5 text-sky-400" />
+          <span className="text-sm font-bold text-white">Nexora</span>
+        </div>
+        <span className="w-8" aria-hidden="true" />
+      </header>
+
+      {/* Mobile Backdrop */}
+      {sidebarOpen && (
+        <div
+          className="fixed inset-0 z-40 bg-black/60 md:hidden"
+          onClick={() => setSidebarOpen(false)}
+          aria-hidden="true"
+        />
+      )}
+
       {/* Sidebar */}
-      <aside className="w-60 shrink-0 border-r border-slate-800 bg-slate-900/50 flex flex-col">
-        <div className="flex items-center gap-2.5 px-5 py-4 border-b border-slate-800">
-          <div className="h-9 w-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400">
-            <Cloud className="h-5 w-5" />
+      <aside
+        className={`fixed inset-y-0 left-0 z-50 w-60 shrink-0 border-r border-slate-800 bg-slate-900 md:bg-slate-900/50 flex flex-col transition-transform duration-200 md:static md:translate-x-0 ${
+          sidebarOpen ? 'translate-x-0' : '-translate-x-full'
+        }`}
+      >
+        <div className="flex items-center justify-between gap-2 px-5 py-4 border-b border-slate-800">
+          <div className="flex items-center gap-2.5 min-w-0">
+            <div className="h-9 w-9 rounded-lg bg-sky-500/15 border border-sky-500/30 flex items-center justify-center text-sky-400 shrink-0">
+              <Cloud className="h-5 w-5" />
+            </div>
+            <div className="min-w-0">
+              <h1 className="text-base font-bold text-white leading-tight">Nexora</h1>
+              <p className="text-[11px] text-slate-500 truncate">{user.displayName}</p>
+            </div>
           </div>
-          <div className="min-w-0">
-            <h1 className="text-base font-bold text-white leading-tight">Nexora</h1>
-            <p className="text-[11px] text-slate-500 truncate">{user.displayName}</p>
-          </div>
+          <button
+            type="button"
+            onClick={() => setSidebarOpen(false)}
+            className="md:hidden rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+            aria-label="Close navigation menu"
+          >
+            <X className="h-4 w-4" />
+          </button>
         </div>
 
         <nav className="flex-1 p-3 space-y-1">
           <NavButton
             active={tab === 'drive'}
-            onClick={() => setTab('drive')}
+            onClick={() => selectTab('drive')}
             icon={<HardDrive className="h-4 w-4" />}
             label="My Drive"
           />
           <NavButton
             active={tab === 'photos'}
-            onClick={() => setTab('photos')}
+            onClick={() => selectTab('photos')}
             icon={<ImageIcon className="h-4 w-4" />}
             label="Photos"
           />
           <NavButton
             active={tab === 'trash'}
-            onClick={() => setTab('trash')}
+            onClick={() => selectTab('trash')}
             icon={<Trash2 className="h-4 w-4" />}
             label="Trash"
           />
           {user.role === 'ROLE_ADMIN' && (
             <NavButton
               active={tab === 'admin'}
-              onClick={() => setTab('admin')}
+              onClick={() => selectTab('admin')}
               icon={<Shield className="h-4 w-4 text-amber-400" />}
               label="Admin"
             />

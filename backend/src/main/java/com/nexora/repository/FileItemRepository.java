@@ -170,8 +170,8 @@ public class FileItemRepository {
         );
     }
 
-    public void deleteByIdAndOwner(String id, String ownerId) {
-        jdbc.update("DELETE FROM file_items WHERE id = ? AND owner_id = ?", id, ownerId);
+    public int deleteByIdAndOwner(String id, String ownerId) {
+        return jdbc.update("DELETE FROM file_items WHERE id = ? AND owner_id = ?", id, ownerId);
     }
 
     public long countFiles() {

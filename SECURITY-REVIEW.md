@@ -1,27 +1,35 @@
-# Nexora Security and Cross-Platform Review
+# Nexora Full Security and Bug Review
 
 Review date: 2027-01-01
 
-## Security review
+## Findings
 
-No current exploitable vulnerability was reported by the static security-review pass. The earlier concern about refresh tokens surviving an administrative account disable appears fixed in [AdminController.java](backend/src/main/java/com/nexora/controller/AdminController.java#L157), and a disable/re-enable regression test is present in [TokenVersionRevocationTest.java](backend/src/test/java/com/nexora/TokenVersionRevocationTest.java#L209). That test could not be executed in this environment.
+| # | Severity | File | Lines | Vulnerability | Confidence |
+|---|----------|------|-------|---------------|------------|
+| 1 | 🟡 MEDIUM | [AuthService.java](backend/src/main/java/com/nexora/service/AuthService.java#L185), [AdminController.java](backend/src/main/java/com/nexora/controller/AdminController.java#L143) | `AuthService.java:185-208, 223-249`; `AdminController.java:143-164, 175-186` | A self-service password change can race an administrator disabling the account or resetting its password. The self-service flow verifies an earlier password/account state, then updates credentials and issues tokens without a conditional check that the account is still enabled and unchanged. It can overwrite an admin reset or leave a refresh token issued after disable/revocation. | 8/10 |
+| 2 | 🟡 MEDIUM | [api.ts](web/src/lib/api.ts#L117) | 117-178, 368-369 | Resumable upload identity for large files is based on up to sixteen sampled 64-KiB windows, not the entire content. Two same-sized files with matching metadata and sampled windows can reuse a session; already-uploaded chunks from the first file may be combined with chunks from the second. | 8/10 |
 
-## Functional and packaging findings
+### Recommended remediation
 
-| # | Severity | File | Lines | Issue and user impact | Confidence |
-|---|----------|------|-------|----------------------|------------|
-| 1 | 🟠 HIGH | [tauri.conf.json](desktop-tauri/src-tauri/tauri.conf.json#L9), [release-installers.yml](.github/workflows/release-installers.yml#L60), [api.ts](web/src/lib/api.ts#L175) | `tauri.conf.json:9`; workflow `60-71`, `90-101` | The Linux and Windows installer jobs build the web bundle with `VITE_API_BASE_URL` in one workflow step, then Tauri's `beforeBuildCommand` runs another Vite build without that step-scoped variable. The packaged frontend therefore uses an empty API base and sends API requests to the Tauri app origin instead of the Nexora server. | 9/10 |
-| 2 | 🟠 HIGH | [tauri.conf.json](desktop-tauri/src-tauri/tauri.conf.json#L31) | 31 | The configured `icons/icon.png` exists in this worktree but is untracked. A clean CI checkout will not contain it, so Tauri packaging is expected to fail unless the icon is committed or generated during the workflow. | 9/10 |
-| 3 | 🟡 MEDIUM | [PhotosView.tsx](web/src/components/PhotosView.tsx#L235), [FileController.java](backend/src/main/java/com/nexora/controller/FileController.java#L120) | `PhotosView.tsx:235-260`; `FileController.java:120` | Photos signs all loaded image URLs in one batch, while the backend rejects batches over 120 entries. After loading more than 120 images, the signing query fails and image previews show errors. | 10/10 |
-| 4 | 🟡 MEDIUM | [api.ts](web/src/lib/api.ts#L117) | 117-137, 368-369 | For large files, resumable-upload identity uses sampled windows rather than the full content. Two large files with matching sampled bytes and metadata can reuse a session and combine old and new chunks, corrupting the uploaded file. | 8/10 |
-| 5 | ⚪ LOW | [App.tsx](web/src/App.tsx#L59) | 59 | The mobile UI retains a fixed 240-pixel sidebar, leaving little room for Drive and Photos on typical phone screens. | 9/10 |
-| 6 | ⚪ LOW | [package.json](mobile-capacitor/package.json#L6) | 6 | The `build:web` script uses POSIX inline environment-variable syntax and fails under the usual Windows npm shell. | 10/10 |
-| 7 | ⚪ LOW | [restore.sh](scripts/restore.sh#L31) | 31, 91 | If a restore command fails after the services are stopped, `set -e` exits before the final `docker compose up`, leaving the stack stopped until an operator restarts it. | 9/10 |
+- Make self-service password changes transactional with account disable/reset. Use a conditional update against the expected password hash, token version, and enabled state; issue replacement tokens only if the update succeeds. Add deterministic concurrent tests for password change versus admin disable and reset.
+- For resumable uploads, bind session reuse to a complete content digest or verify each reused chunk against the selected file before skipping it. Keep the tradeoff for hashing large files explicit.
+
+## Changes that appear to address prior findings
+
+- Refresh-token rotation and account disable now use transactional revocation and conditional token insertion; the prior refresh/disable race appears addressed.
+- The upload cleanup variable is initialized, avoiding the previously suspected Java definite-assignment build issue.
+- WebP is no longer advertised as thumbnail-supported without an ImageIO reader.
+- The Linux build instructions export `VITE_API_BASE_URL` for the Tauri rebuild.
+- The Capacitor web build script no longer uses POSIX-only environment assignment.
+- The web sidebar now has a mobile menu instead of permanently consuming narrow-screen width.
+- Missing photo URLs now display an unavailable/error state rather than remaining in a loading shimmer.
+
+These are source-level observations, not verified runtime results.
 
 ## Review scope
 
-Static source/configuration review covered the backend, web frontend, Tauri Linux and Windows packaging, Capacitor Android configuration, Docker Compose, and backup/restore scripts. This repository does not include iOS or macOS build targets.
+Static review covered backend authentication, account administration, file and upload flows, web UI, Tauri Linux/Windows packaging, Capacitor Android configuration, and repository scripts/configuration. No iOS or macOS targets are present in this repository.
 
 ## Validation limits
 
-JSON and Maven XML parsing, shell syntax checks, and `git diff --check` passed. Java, Maven, Node.js, npm, Docker, Cargo, and Gradle were unavailable, so backend tests, frontend builds, installer builds, and device/runtime tests were not run. These results do not prove the application is bug-free.
+Parsed 135 JSON files and `backend/pom.xml`; `bash -n` passed for backup/restore scripts; `git diff --check` passed. Java/javac, Maven, Node.js/npm, Cargo/Rust, and Docker are unavailable, so backend tests/builds, frontend typecheck/build, native installer builds, and device/runtime testing could not be run. The added concurrency test was not executed. This review cannot guarantee the software is bug-free.

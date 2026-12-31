@@ -62,7 +62,8 @@ mvn -f backend/pom.xml test
 ```bash
 sudo apt-get update && sudo apt-get install -y \
   libwebkit2gtk-4.1-dev libappindicator3-dev librsvg2-dev patchelf build-essential libssl-dev libgtk-3-dev
-VITE_API_BASE_URL=https://homeserver.tail9f57bb.ts.net npm --prefix web run build
+export VITE_API_BASE_URL=https://homeserver.tail9f57bb.ts.net
+npm --prefix web run build
 npm --prefix desktop-tauri install
 cd desktop-tauri && npx tauri build --bundles deb
 # Output: desktop-tauri/src-tauri/target/release/bundle/deb/*.deb
