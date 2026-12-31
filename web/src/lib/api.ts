@@ -301,7 +301,7 @@ async function tryRefresh(): Promise<boolean> {
   const native = isNativeShell();
   const usedRefreshToken = native ? localStorage.getItem(REFRESH_KEY) : null;
 
-  let currentPromise: Promise<boolean>;
+  let currentPromise: Promise<boolean> | null = null;
   currentPromise = (async () => {
     try {
       const res = await fetch(apiUrl('/api/v1/auth/refresh'), {
@@ -330,7 +330,7 @@ async function tryRefresh(): Promise<boolean> {
     } catch {
       return false;
     } finally {
-      if (inFlightRefresh === currentPromise) {
+      if (currentPromise && inFlightRefresh === currentPromise) {
         inFlightRefresh = null;
       }
     }
