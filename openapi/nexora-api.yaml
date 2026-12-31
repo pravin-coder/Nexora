@@ -1,0 +1,486 @@
+openapi: 3.1.0
+info:
+  title: Nexora API
+  version: 1.0.0
+  description: |
+    Self-hosted Google Drive / Google Photos-style bidirectional file platform API.
+    Supports JWT Bearer tokens (desktop/mobile) and HttpOnly cookies (web).
+    All file and folder paths are scoped strictly to the authenticated user's
+    immutable server-provisioned folder (`u_<uuid>`).
+servers:
+  - url: https://homeserver.tail9f57bb.ts.net
+    description: Tailscale Funnel production origin
+  - url: http://127.0.0.1:8080
+    description: Local loopback server
+
+tags:
+  - name: Auth
+  - name: Files
+  - name: Uploads
+  - name: Photos
+  - name: Admin
+  - name: Health
+
+paths:
+  /api/v1/auth/register:
+    post:
+      tags: [Auth]
+      summary: Register a new account and provision isolated storage folder u_<uuid>
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/RegisterRequest'
+      responses:
+        '201':
+          description: Registered and authenticated
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '409':
+          description: Email already registered
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/auth/login:
+    post:
+      tags: [Auth]
+      summary: Authenticate with email and password
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              $ref: '#/components/schemas/LoginRequest'
+      responses:
+        '200':
+          description: Authenticated (sets HttpOnly cookies and returns JWT tokens)
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Invalid credentials
+        '403':
+          description: Account disabled
+        '429':
+          $ref: '#/components/responses/RateLimited'
+
+  /api/v1/auth/refresh:
+    post:
+      tags: [Auth]
+      summary: Rotate refresh token and issue a new access token
+      requestBody:
+        required: false
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                refreshToken:
+                  type: string
+      responses:
+        '200':
+          description: Tokens refreshed
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/AuthResponse'
+        '401':
+          description: Invalid or expired refresh token
+
+  /api/v1/auth/logout:
+    post:
+      tags: [Auth]
+      summary: Revoke refresh token and clear auth cookies
+      responses:
+        '204':
+          description: Logged out
+
+  /api/v1/auth/me:
+    get:
+      tags: [Auth]
+      summary: Get current user profile and storage usage
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Current user
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/UserProfile'
+
+  /api/v1/files:
+    get:
+      tags: [Files]
+      summary: List items in a folder or trash
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: parentId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: trashed
+          in: query
+          schema: { type: boolean, default: false }
+        - name: q
+          in: query
+          schema: { type: string }
+      responses:
+        '200':
+          description: List of file and folder items
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/FileItem'
+
+  /api/v1/files/folders:
+    post:
+      tags: [Files]
+      summary: Create a folder
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [name]
+              properties:
+                name: { type: string }
+                parentId: { type: string, format: uuid, nullable: true }
+      responses:
+        '201':
+          description: Folder created
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileItem'
+
+  /api/v1/files/upload:
+    post:
+      tags: [Files]
+      summary: Stream a multipart file upload directly to disk
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          multipart/form-data:
+            schema:
+              type: object
+              required: [file]
+              properties:
+                file: { type: string, format: binary }
+                parentId: { type: string, format: uuid, nullable: true }
+      responses:
+        '201':
+          description: File uploaded
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileItem'
+        '413':
+          description: File exceeds limit or user quota
+        '429':
+          $ref: '#/components/responses/RateLimited'
+        '503':
+          $ref: '#/components/responses/ServiceBusy'
+
+  /api/v1/files/{id}/download:
+    get:
+      tags: [Files]
+      summary: Download or stream file content with HTTP Range (206) support
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: inline
+          in: query
+          schema: { type: boolean, default: false }
+        - name: Range
+          in: header
+          schema: { type: string, example: bytes=0-1048575 }
+      responses:
+        '200':
+          description: Full file stream
+        '206':
+          description: Partial content stream
+        '404':
+          description: Not found (or owned by another user)
+
+  /api/v1/files/{id}/thumbnail:
+    get:
+      tags: [Files]
+      summary: Fetch generated thumbnail for an image
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: JPEG thumbnail image
+        '202':
+          description: Thumbnail generation queued
+        '404':
+          description: Not found
+
+  /api/v1/files/{id}:
+    patch:
+      tags: [Files]
+      summary: Rename or move a file or folder
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                name: { type: string }
+                parentId: { type: string, format: uuid, nullable: true }
+                moveToRoot: { type: boolean }
+      responses:
+        '200':
+          description: Updated item
+          content:
+            application/json:
+              schema:
+                $ref: '#/components/schemas/FileItem'
+    delete:
+      tags: [Files]
+      summary: Soft-delete to trash (or permanently delete when permanent=true)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: permanent
+          in: query
+          schema: { type: boolean, default: false }
+      responses:
+        '204':
+          description: Deleted
+
+  /api/v1/files/{id}/restore:
+    post:
+      tags: [Files]
+      summary: Restore an item from trash
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '200':
+          description: Restored item
+
+  /api/v1/uploads/init:
+    post:
+      tags: [Uploads]
+      summary: Initialize a chunked/resumable upload session
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [fileName, totalSize, totalChunks]
+              properties:
+                fileName: { type: string }
+                mimeType: { type: string }
+                totalSize: { type: integer, format: int64 }
+                totalChunks: { type: integer }
+                parentId: { type: string, format: uuid, nullable: true }
+      responses:
+        '201':
+          description: Upload session created
+
+  /api/v1/uploads/{sessionId}/chunks/{index}:
+    put:
+      tags: [Uploads]
+      summary: Upload a single chunk (0-indexed)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+        - name: index
+          in: path
+          required: true
+          schema: { type: integer }
+      requestBody:
+        required: true
+        content:
+          application/octet-stream:
+            schema: { type: string, format: binary }
+      responses:
+        '200':
+          description: Chunk recorded
+
+  /api/v1/uploads/{sessionId}/complete:
+    post:
+      tags: [Uploads]
+      summary: Assemble chunks into final file in user storage root
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: sessionId
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      responses:
+        '201':
+          description: Upload completed
+
+  /api/v1/photos:
+    get:
+      tags: [Photos]
+      summary: Paginated chronological photo & video timeline
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: page
+          in: query
+          schema: { type: integer, default: 0 }
+        - name: size
+          in: query
+          schema: { type: integer, default: 60 }
+      responses:
+        '200':
+          description: Timeline page
+
+  /api/v1/admin/overview:
+    get:
+      tags: [Admin]
+      summary: System, JVM, disk, DB, upload semaphore, and thumbnail queue metrics (ROLE_ADMIN)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Overview metrics
+        '403':
+          description: Forbidden
+
+  /api/v1/admin/users:
+    get:
+      tags: [Admin]
+      summary: List all users with quota and usage (ROLE_ADMIN)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: User list
+
+  /api/v1/admin/users/{id}:
+    patch:
+      tags: [Admin]
+      summary: Update user quota or enabled flag (ROLE_ADMIN)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: id
+          in: path
+          required: true
+          schema: { type: string, format: uuid }
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              properties:
+                quotaBytes: { type: integer, format: int64 }
+                enabled: { type: boolean }
+      responses:
+        '200':
+          description: Updated user
+
+  /api/v1/admin/audit-logs:
+    get:
+      tags: [Admin]
+      summary: Recent audit log entries (ROLE_ADMIN)
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      responses:
+        '200':
+          description: Audit logs
+
+components:
+  securitySchemes:
+    bearerAuth:
+      type: http
+      scheme: bearer
+      bearerFormat: JWT
+    cookieAuth:
+      type: apiKey
+      in: cookie
+      name: nx_access
+
+  responses:
+    RateLimited:
+      description: Too many requests
+      headers:
+        Retry-After:
+          schema: { type: integer }
+    ServiceBusy:
+      description: Upload or worker capacity saturated
+      headers:
+        Retry-After:
+          schema: { type: integer }
+
+  schemas:
+    RegisterRequest:
+      type: object
+      required: [email, password, displayName]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string, minLength: 8 }
+        displayName: { type: string, minLength: 1, maxLength: 80 }
+    LoginRequest:
+      type: object
+      required: [email, password]
+      properties:
+        email: { type: string, format: email }
+        password: { type: string }
+    UserProfile:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        email: { type: string }
+        displayName: { type: string }
+        role: { type: string, enum: [ROLE_USER, ROLE_ADMIN] }
+        quotaBytes: { type: integer, format: int64 }
+        usedBytes: { type: integer, format: int64 }
+        enabled: { type: boolean }
+        createdAt: { type: string, format: date-time }
+    AuthResponse:
+      type: object
+      properties:
+        accessToken: { type: string }
+        refreshToken: { type: string }
+        expiresIn: { type: integer, format: int64 }
+        user: { $ref: '#/components/schemas/UserProfile' }
+    FileItem:
+      type: object
+      properties:
+        id: { type: string, format: uuid }
+        parentId: { type: string, format: uuid, nullable: true }
+        name: { type: string }
+        folder: { type: boolean }
+        mimeType: { type: string, nullable: true }
+        sizeBytes: { type: integer, format: int64 }
+        trashed: { type: boolean }
+        thumbnailStatus: { type: string, enum: [NONE, PENDING, READY, FAILED] }
+        takenAt: { type: string, format: date-time, nullable: true }
+        createdAt: { type: string, format: date-time }
+        updatedAt: { type: string, format: date-time }

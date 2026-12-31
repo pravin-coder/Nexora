@@ -1,0 +1,85 @@
+server:
+  port: ${SERVER_PORT:8080}
+  address: ${SERVER_ADDRESS:127.0.0.1}
+  forward-headers-strategy: none
+  compression:
+    enabled: true
+    mime-types: application/json,text/plain,text/css,application/javascript
+  tomcat:
+    max-swallow-size: -1
+    connection-timeout: 30s
+    threads:
+      max: 100
+      min-spare: 10
+
+spring:
+  application:
+    name: nexora-backend
+  datasource:
+    url: jdbc:sqlite:${APP_DB_PATH:./data/db/nexora.db}
+    driver-class-name: org.sqlite.JDBC
+    hikari:
+      maximum-pool-size: 4
+      minimum-idle: 1
+      connection-timeout: 10000
+      connection-init-sql: "PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA busy_timeout=5000; PRAGMA foreign_keys=ON;"
+  flyway:
+    enabled: true
+    locations: classpath:db/migration
+    baseline-on-migrate: true
+  servlet:
+    multipart:
+      enabled: true
+      max-file-size: ${MAX_FILE_SIZE:524288000}
+      max-request-size: ${MAX_REQUEST_SIZE:534773760}
+      file-size-threshold: 1MB
+      location: ${APP_TEMP_DIR:./data/tmp}
+
+management:
+  endpoints:
+    web:
+      exposure:
+        include: health,info,metrics
+  endpoint:
+    health:
+      show-details: when_authorized
+      probes:
+        enabled: true
+  health:
+    diskspace:
+      enabled: true
+      path: ${STORAGE_ROOT:./data/storage}
+      threshold: 100MB
+
+nexora:
+  storage-root: ${STORAGE_ROOT:./data/storage}
+  temp-dir: ${APP_TEMP_DIR:./data/tmp}
+  public-base-url: ${PUBLIC_BASE_URL:https://homeserver.tail9f57bb.ts.net}
+  cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://homeserver.tail9f57bb.ts.net,http://localhost:5173,http://tauri.localhost,https://tauri.localhost,capacitor://localhost,http://localhost}
+  default-user-quota-bytes: ${DEFAULT_USER_QUOTA_BYTES:21474836480}
+  max-file-size-bytes: ${MAX_FILE_SIZE:524288000}
+  upload-chunk-size-bytes: ${UPLOAD_CHUNK_SIZE:5242880}
+  max-concurrent-uploads: ${MAX_CONCURRENT_UPLOADS:4}
+  upload-queue-capacity: ${UPLOAD_QUEUE_CAPACITY:16}
+  upload-acquire-timeout-ms: ${UPLOAD_ACQUIRE_TIMEOUT_MS:3000}
+  max-thumbnail-workers: ${MAX_THUMBNAIL_WORKERS:2}
+  thumbnail-queue-capacity: ${THUMBNAIL_QUEUE_CAPACITY:128}
+  thumbnail-max-dimension: ${THUMBNAIL_MAX_DIMENSION:480}
+  rate-limit-rpm: ${RATE_LIMIT_RPM:120}
+  rate-limit-auth-rpm: ${RATE_LIMIT_AUTH_RPM:20}
+  rate-limit-upload-rpm: ${RATE_LIMIT_UPLOAD_RPM:30}
+  trusted-proxies: ${NEXORA_TRUSTED_PROXIES:127.0.0.1,::1,0:0:0:0:0:0:0:1,172.16.0.0/12}
+  jwt:
+    secret: ${JWT_SECRET:dev-only-insecure-secret-change-me-at-least-64-bytes-long-for-hs256-signing!!}
+    access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
+    refresh-ttl-days: ${JWT_REFRESH_TTL_DAYS:30}
+    cookie-secure: ${COOKIE_SECURE:false}
+    cookie-same-site: ${COOKIE_SAME_SITE:Lax}
+  bootstrap-admin:
+    email: ${ADMIN_EMAIL:}
+    password: ${ADMIN_PASSWORD:}
+
+logging:
+  level:
+    root: INFO
+    com.nexora: INFO
