@@ -70,6 +70,7 @@ public class FileController {
 
     public record CreateFolderRequest(@NotBlank String name, String parentId) {}
     public record UpdateItemRequest(String name, String parentId, Boolean moveToRoot) {}
+    public record CopyItemRequest(String name, String parentId, Boolean copyToRoot) {}
 
     public FileController(
             FileService fileService,
@@ -199,6 +200,9 @@ public class FileController {
             @RequestHeader(value = HttpHeaders.RANGE, required = false) String rangeHeader
     ) throws IOException {
         FileItemRecord item = fileService.getOwnedItem(principal.userId(), id);
+        if (item.trashed()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "File is in trash");
+        }
         return streamFile(item, principal.storageUuid(), inline, rangeHeader);
     }
 
@@ -208,6 +212,9 @@ public class FileController {
             boolean inline,
             String rangeHeader
     ) throws IOException {
+        if (item.trashed()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "File is in trash");
+        }
         if (item.folder() || item.storageRelPath() == null) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot download a folder");
         }
@@ -417,6 +424,9 @@ public class FileController {
             @PathVariable String id
     ) throws IOException {
         FileItemRecord item = fileService.getOwnedItem(principal.userId(), id);
+        if (item.trashed()) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "File is in trash");
+        }
         return streamThumbnail(item, principal.storageUuid());
     }
 
@@ -433,6 +443,24 @@ public class FileController {
                 ClientIpResolver.resolve(request, properties.getTrustedProxyList())
         );
         return FileItemDto.from(updated);
+    }
+
+    @PostMapping("/{id}/copy")
+    public ResponseEntity<FileItemDto> copy(
+            @AuthenticationPrincipal NexoraPrincipal principal,
+            @PathVariable String id,
+            @RequestBody(required = false) CopyItemRequest req,
+            HttpServletRequest request
+    ) {
+        String name = req != null ? req.name() : null;
+        String parentId = req != null ? req.parentId() : null;
+        boolean copyToRoot = req != null && Boolean.TRUE.equals(req.copyToRoot());
+        FileItemRecord copied = fileService.copyItem(
+                principal.userId(), principal.storageUuid(), principal.email(),
+                id, parentId, copyToRoot, name,
+                ClientIpResolver.resolve(request, properties.getTrustedProxyList())
+        );
+        return ResponseEntity.status(HttpStatus.CREATED).body(FileItemDto.from(copied));
     }
 
     @DeleteMapping("/{id}")

@@ -6,6 +6,7 @@ import {
   ArrowUp,
   CheckSquare,
   ChevronRight,
+  Copy,
   Download,
   File as FileIcon,
   FileArchive,
@@ -14,10 +15,12 @@ import {
   Folder,
   FolderInput,
   FolderPlus,
+  FolderTree as FolderTreeIcon,
   Image as ImageIcon,
   Info,
   LayoutGrid,
   List,
+  MoreHorizontal,
   Pencil,
   RefreshCw,
   RotateCcw,
@@ -30,6 +33,7 @@ import {
   X,
 } from 'lucide-react';
 import { api, formatBytes, type FileItem } from '../lib/api';
+import { FolderTree } from './FolderTree';
 import { Modal } from './Modal';
 import { useToast } from './Toast';
 import { useUploadQueue } from './UploadQueue';
@@ -44,7 +48,9 @@ interface Crumb {
   name: string;
 }
 
-type TypeFilter = 'all' | 'folders' | 'images' | 'videos' | 'documents';
+type TypeFilter = 'all' | 'folders' | 'images' | 'videos' | 'audio' | 'documents';
+type DateFilter = 'all' | 'today' | '7d' | '30d';
+type SizeFilter = 'all' | 'small' | 'medium' | 'large';
 type SortField = 'name' | 'size' | 'updated';
 
 function getFileIcon(item: FileItem, large = false) {
@@ -82,9 +88,31 @@ function matchesFilter(item: FileItem, filter: TypeFilter): boolean {
   const mime = item.mimeType ?? '';
   if (filter === 'images') return mime.startsWith('image/');
   if (filter === 'videos') return mime.startsWith('video/');
+  if (filter === 'audio') return mime.startsWith('audio/');
   if (filter === 'documents') {
     return mime === 'application/pdf' || mime.startsWith('text/') || mime === 'application/json';
   }
+  return true;
+}
+
+function matchesDateFilter(item: FileItem, filter: DateFilter): boolean {
+  if (filter === 'all') return true;
+  const updatedMs = Date.parse(item.updatedAt);
+  if (!Number.isFinite(updatedMs)) return true;
+  const ageMs = Date.now() - updatedMs;
+  if (filter === 'today') return ageMs <= 24 * 60 * 60 * 1000;
+  if (filter === '7d') return ageMs <= 7 * 24 * 60 * 60 * 1000;
+  if (filter === '30d') return ageMs <= 30 * 24 * 60 * 60 * 1000;
+  return true;
+}
+
+function matchesSizeFilter(item: FileItem, filter: SizeFilter): boolean {
+  if (filter === 'all') return true;
+  if (item.folder) return false;
+  const mb = item.sizeBytes / (1024 * 1024);
+  if (filter === 'small') return mb < 1;
+  if (filter === 'medium') return mb >= 1 && mb <= 50;
+  if (filter === 'large') return mb > 50;
   return true;
 }
 
@@ -98,6 +126,8 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
   const [search, setSearch] = useState('');
   const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [dateFilter, setDateFilter] = useState<DateFilter>('all');
+  const [sizeFilter, setSizeFilter] = useState<SizeFilter>('all');
   const [sortField, setSortField] = useState<SortField>('name');
   const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [layout, setLayout] = useState<'grid' | 'list'>('list');
@@ -105,6 +135,9 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
 
   const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
   const [detailItem, setDetailItem] = useState<FileItem | null>(null);
+  const [treeOpenDesktop, setTreeOpenDesktop] = useState(true);
+  const [treeOpenMobile, setTreeOpenMobile] = useState(false);
+  const [crumbOverflowOpen, setCrumbOverflowOpen] = useState(false);
 
   // Modals
   const [newFolderOpen, setNewFolderOpen] = useState(false);
@@ -112,6 +145,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   const [renameTarget, setRenameTarget] = useState<FileItem | null>(null);
   const [renameValue, setRenameValue] = useState('');
   const [moveTargets, setMoveTargets] = useState<FileItem[]>([]);
+  const [folderPickerMode, setFolderPickerMode] = useState<'move' | 'copy'>('move');
   const [moveBrowseId, setMoveBrowseId] = useState<string | null>(null);
   const [moveCrumbs, setMoveCrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
   const [deleteTargets, setDeleteTargets] = useState<FileItem[]>([]);
@@ -137,7 +171,12 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   });
 
   const items = useMemo(() => {
-    const filtered = rawItems.filter((item) => matchesFilter(item, typeFilter));
+    const filtered = rawItems.filter(
+      (item) =>
+        matchesFilter(item, typeFilter) &&
+        matchesDateFilter(item, dateFilter) &&
+        matchesSizeFilter(item, sizeFilter)
+    );
     const sorted = [...filtered].sort((a, b) => {
       if (a.folder !== b.folder) return a.folder ? -1 : 1;
       let cmp = 0;
@@ -151,7 +190,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
       return sortDir === 'asc' ? cmp : -cmp;
     });
     return sorted;
-  }, [rawItems, typeFilter, sortField, sortDir]);
+  }, [rawItems, typeFilter, dateFilter, sizeFilter, sortField, sortDir]);
 
   const totalSize = useMemo(
     () => items.reduce((sum, item) => sum + (item.folder ? 0 : item.sizeBytes), 0),
@@ -166,9 +205,20 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
 
   function refresh() {
     void queryClient.invalidateQueries({ queryKey: ['files'] });
+    void queryClient.invalidateQueries({ queryKey: ['folder-tree'] });
     void queryClient.invalidateQueries({ queryKey: ['photos'] });
+    void queryClient.invalidateQueries({ queryKey: ['audio'] });
     void queryClient.invalidateQueries({ queryKey: ['move-folders'] });
     onUserStatsChange();
+  }
+
+  function applyBreadcrumbPath(nextCrumbs: Crumb[]) {
+    setSearch('');
+    setSelectedIds(new Set());
+    setDetailItem(null);
+    setCrumbOverflowOpen(false);
+    setTreeOpenMobile(false);
+    setBreadcrumbs(nextCrumbs.length > 0 ? nextCrumbs : [{ id: null, name: 'My Drive' }]);
   }
 
   function navigateToFolder(folder: FileItem) {
@@ -248,10 +298,12 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
     }
   }
 
-  function openMoveModal(targets: FileItem[]) {
+  function openMoveModal(targets: FileItem[], mode: 'move' | 'copy' = 'move') {
+    setFolderPickerMode(mode);
     setMoveTargets(targets);
-    setMoveBrowseId(null);
-    setMoveCrumbs([{ id: null, name: 'My Drive' }]);
+    setMoveBrowseId(currentParentId);
+    setMoveCrumbs(mode === 'copy' ? [...breadcrumbs] : [{ id: null, name: 'My Drive' }]);
+    if (mode === 'move') setMoveBrowseId(null);
   }
 
   async function submitMove() {
@@ -261,22 +313,33 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
     let failed = 0;
     for (const target of moveTargets) {
       try {
-        await api.moveItem(target.id, moveBrowseId);
+        if (folderPickerMode === 'copy') {
+          await api.copyItem(target.id, moveBrowseId);
+        } else {
+          await api.moveItem(target.id, moveBrowseId);
+        }
         succeeded++;
       } catch (err) {
         failed++;
-        notify('error', `Failed to move "${target.name}"`, err instanceof Error ? err.message : undefined);
+        notify(
+          'error',
+          `Failed to ${folderPickerMode} "${target.name}"`,
+          err instanceof Error ? err.message : undefined
+        );
       }
     }
     setActionBusy(false);
     setMoveTargets([]);
     setSelectedIds(new Set());
-    if (detailItem && moveTargets.some((t) => t.id === detailItem.id)) {
+    if (folderPickerMode === 'move' && detailItem && moveTargets.some((t) => t.id === detailItem.id)) {
       setDetailItem(null);
     }
     if (succeeded > 0) {
       const destName = moveCrumbs[moveCrumbs.length - 1].name;
-      notify('success', `Moved ${succeeded} item${succeeded === 1 ? '' : 's'} to ${destName}`);
+      notify(
+        'success',
+        `${folderPickerMode === 'copy' ? 'Copied' : 'Moved'} ${succeeded} item${succeeded === 1 ? '' : 's'} to ${destName}`
+      );
       refresh();
     } else if (failed === 0) {
       refresh();
@@ -381,33 +444,103 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
       <div className="shrink-0 border-b border-slate-800/80 bg-[#0b0f18]/80 backdrop-blur px-4 sm:px-6 py-3.5 space-y-3">
         <div className="flex flex-wrap items-center justify-between gap-3">
           {/* Breadcrumbs */}
-          <div className="flex items-center gap-1 min-w-0 flex-wrap">
+          <div className="flex items-center gap-1.5 min-w-0 flex-wrap">
+            {!trashed && (
+              <>
+                <button
+                  type="button"
+                  onClick={() => setTreeOpenDesktop((v) => !v)}
+                  className={`hidden lg:inline-flex items-center justify-center rounded-lg border p-1.5 text-xs transition shrink-0 ${
+                    treeOpenDesktop
+                      ? 'border-sky-500/30 bg-sky-500/10 text-sky-300'
+                      : 'border-slate-800 bg-slate-900 text-slate-400 hover:text-white'
+                  }`}
+                  title={treeOpenDesktop ? 'Hide folder tree' : 'Show folder tree'}
+                  aria-label={treeOpenDesktop ? 'Hide folder tree' : 'Show folder tree'}
+                >
+                  <FolderTreeIcon className="h-3.5 w-3.5" />
+                </button>
+                <button
+                  type="button"
+                  onClick={() => setTreeOpenMobile(true)}
+                  className="lg:hidden inline-flex items-center justify-center rounded-lg border border-slate-800 bg-slate-900 p-1.5 text-slate-400 hover:text-white transition shrink-0"
+                  title="Open folder tree"
+                  aria-label="Open folder tree"
+                >
+                  <FolderTreeIcon className="h-3.5 w-3.5" />
+                </button>
+              </>
+            )}
+
             {trashed ? (
               <div className="flex items-center gap-2">
                 <Trash2 className="h-4 w-4 text-rose-400" />
                 <h2 className="text-base font-semibold text-white">Trash</h2>
               </div>
             ) : (
-              breadcrumbs.map((crumb, idx) => (
-                <div key={crumb.id ?? 'root'} className="flex items-center gap-1">
-                  {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-slate-600 shrink-0" />}
-                  <button
-                    type="button"
-                    onClick={() => {
-                      setBreadcrumbs(breadcrumbs.slice(0, idx + 1));
-                      setSelectedIds(new Set());
-                      setDetailItem(null);
-                    }}
-                    className={`rounded-md px-1.5 py-0.5 text-sm transition truncate max-w-[180px] ${
-                      idx === breadcrumbs.length - 1
-                        ? 'font-semibold text-white'
-                        : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
-                    }`}
-                  >
-                    {crumb.name}
-                  </button>
-                </div>
-              ))
+              <nav aria-label="Folder breadcrumb" className="min-w-0">
+                <ol className="flex items-center gap-1 flex-wrap">
+                  {breadcrumbs.length > 3 && (
+                    <li className="relative flex items-center gap-1 sm:hidden">
+                      <button
+                        type="button"
+                        onClick={() => setCrumbOverflowOpen((v) => !v)}
+                        className="inline-flex items-center justify-center rounded-md px-1.5 py-0.5 text-slate-400 hover:bg-slate-800/60 hover:text-white transition"
+                        aria-label="Show hidden parent folders"
+                        aria-expanded={crumbOverflowOpen}
+                      >
+                        <MoreHorizontal className="h-4 w-4" />
+                      </button>
+                      <ChevronRight aria-hidden="true" className="h-3.5 w-3.5 text-slate-600 shrink-0" />
+                      {crumbOverflowOpen && (
+                        <div className="absolute left-0 top-full z-40 mt-1 min-w-[160px] rounded-xl border border-slate-700 bg-[#0f141f] p-1 shadow-xl">
+                          {breadcrumbs.slice(0, -2).map((hiddenCrumb, hIdx) => (
+                            <button
+                              key={hiddenCrumb.id ?? `root-${hIdx}`}
+                              type="button"
+                              onClick={() => applyBreadcrumbPath(breadcrumbs.slice(0, hIdx + 1))}
+                              className="w-full text-left rounded-lg px-2.5 py-1.5 text-xs text-slate-300 hover:bg-slate-800 hover:text-white truncate"
+                            >
+                              {hiddenCrumb.name}
+                            </button>
+                          ))}
+                        </div>
+                      )}
+                    </li>
+                  )}
+
+                  {breadcrumbs.map((crumb, idx) => {
+                    const isLast = idx === breadcrumbs.length - 1;
+                    const hideOnMobile = breadcrumbs.length > 3 && idx < breadcrumbs.length - 2;
+                    return (
+                      <li
+                        key={crumb.id ?? 'root'}
+                        className={`${hideOnMobile ? 'hidden sm:flex' : 'flex'} items-center gap-1`}
+                      >
+                        {idx > 0 && (
+                          <ChevronRight
+                            aria-hidden="true"
+                            className="h-3.5 w-3.5 text-slate-600 shrink-0"
+                          />
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => applyBreadcrumbPath(breadcrumbs.slice(0, idx + 1))}
+                          aria-current={isLast ? 'page' : undefined}
+                          title={crumb.name}
+                          className={`rounded-md px-1.5 py-0.5 text-sm transition truncate max-w-[160px] sm:max-w-[200px] ${
+                            isLast
+                              ? 'font-semibold text-white'
+                              : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                          }`}
+                        >
+                          {crumb.name}
+                        </button>
+                      </li>
+                    );
+                  })}
+                </ol>
+              </nav>
             )}
             <span className="ml-2 hidden sm:inline text-xs text-slate-500 tabular-nums">
               {items.length} item{items.length === 1 ? '' : 's'}
@@ -500,7 +633,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
         {/* Filter pills + sort */}
         <div className="flex flex-wrap items-center justify-between gap-2">
           <div className="flex items-center gap-1.5 overflow-x-auto">
-            {(['all', 'folders', 'images', 'videos', 'documents'] as TypeFilter[]).map((f) => (
+            {(['all', 'folders', 'images', 'videos', 'audio', 'documents'] as TypeFilter[]).map((f) => (
               <button
                 key={f}
                 type="button"
@@ -516,7 +649,29 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
             ))}
           </div>
 
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            <select
+              value={dateFilter}
+              onChange={(e) => setDateFilter(e.target.value as DateFilter)}
+              aria-label="Filter by date"
+              className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 focus:border-sky-500 focus:outline-none"
+            >
+              <option value="all">Any date</option>
+              <option value="today">Today</option>
+              <option value="7d">Last 7 days</option>
+              <option value="30d">Last 30 days</option>
+            </select>
+            <select
+              value={sizeFilter}
+              onChange={(e) => setSizeFilter(e.target.value as SizeFilter)}
+              aria-label="Filter by size"
+              className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 focus:border-sky-500 focus:outline-none"
+            >
+              <option value="all">Any size</option>
+              <option value="small">&lt; 1 MB</option>
+              <option value="medium">1–50 MB</option>
+              <option value="large">&gt; 50 MB</option>
+            </select>
             <select
               value={sortField}
               onChange={(e) => setSortField(e.target.value as SortField)}
@@ -552,7 +707,21 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
               Clear
             </button>
           </div>
-          <div className="flex items-center gap-1.5">
+          <div className="flex items-center gap-1.5 flex-wrap">
+            {!trashed && selectedItems.some((i) => !i.folder) && (
+              <button
+                type="button"
+                onClick={() => {
+                  for (const item of selectedItems) {
+                    if (!item.folder) handleDownload(item);
+                  }
+                }}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+              >
+                <Download className="h-3.5 w-3.5" />
+                Download
+              </button>
+            )}
             {trashed ? (
               <button
                 type="button"
@@ -563,14 +732,24 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                 Restore
               </button>
             ) : (
-              <button
-                type="button"
-                onClick={() => openMoveModal(selectedItems)}
-                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
-              >
-                <FolderInput className="h-3.5 w-3.5" />
-                Move
-              </button>
+              <>
+                <button
+                  type="button"
+                  onClick={() => openMoveModal(selectedItems, 'copy')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+                >
+                  <Copy className="h-3.5 w-3.5" />
+                  Copy
+                </button>
+                <button
+                  type="button"
+                  onClick={() => openMoveModal(selectedItems, 'move')}
+                  className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+                >
+                  <FolderInput className="h-3.5 w-3.5" />
+                  Move
+                </button>
+              </>
             )}
             <button
               type="button"
@@ -584,8 +763,51 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
         </div>
       )}
 
-      {/* Body + Details Drawer */}
+      {/* Body + Folder Tree + Details Drawer */}
       <div className="flex-1 min-h-0 flex overflow-hidden">
+        {!trashed && treeOpenDesktop && (
+          <aside className="hidden lg:flex w-56 shrink-0 flex-col border-r border-slate-800/80 bg-[#0b0f18]/70">
+            <FolderTree
+              activeFolderId={currentParentId}
+              breadcrumbs={breadcrumbs}
+              onSelectPath={applyBreadcrumbPath}
+            />
+          </aside>
+        )}
+
+        {/* Mobile Folder Tree Drawer */}
+        {!trashed && treeOpenMobile && (
+          <div className="fixed inset-0 z-50 lg:hidden flex">
+            <div
+              className="fixed inset-0 bg-black/60"
+              onClick={() => setTreeOpenMobile(false)}
+              aria-hidden="true"
+            />
+            <div className="relative z-10 w-64 max-w-[80vw] h-full bg-[#0b0f18] border-r border-slate-800 flex flex-col shadow-2xl">
+              <div className="flex items-center justify-between px-4 py-3 border-b border-slate-800">
+                <span className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+                  Folders
+                </span>
+                <button
+                  type="button"
+                  onClick={() => setTreeOpenMobile(false)}
+                  className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white"
+                  aria-label="Close folder tree"
+                >
+                  <X className="h-4 w-4" />
+                </button>
+              </div>
+              <div className="flex-1 min-h-0">
+                <FolderTree
+                  activeFolderId={currentParentId}
+                  breadcrumbs={breadcrumbs}
+                  onSelectPath={applyBreadcrumbPath}
+                />
+              </div>
+            </div>
+          </div>
+        )}
+
         <div className="flex-1 overflow-y-auto p-4 sm:p-6">
           {isLoading ? (
             <div className="space-y-2">
@@ -831,7 +1053,15 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                                 </button>
                                 <button
                                   type="button"
-                                  onClick={() => openMoveModal([item])}
+                                  onClick={() => openMoveModal([item], 'copy')}
+                                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-300 transition"
+                                  title="Copy"
+                                >
+                                  <Copy className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openMoveModal([item], 'move')}
                                   className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-sky-300 transition"
                                   title="Move"
                                 >
@@ -1103,12 +1333,12 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
         </form>
       </Modal>
 
-      {/* Move Modal */}
+      {/* Move / Copy Modal */}
       <Modal
         open={moveTargets.length > 0}
         onClose={() => setMoveTargets([])}
-        title={`Move ${moveTargets.length} item${moveTargets.length === 1 ? '' : 's'}`}
-        subtitle="Select a destination folder"
+        title={`${folderPickerMode === 'copy' ? 'Copy' : 'Move'} ${moveTargets.length} item${moveTargets.length === 1 ? '' : 's'}`}
+        subtitle={`Select a destination folder to ${folderPickerMode} into`}
       >
         <div className="space-y-3">
           <div className="flex items-center gap-1 flex-wrap text-xs text-slate-400">
@@ -1167,7 +1397,13 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
               onClick={() => void submitMove()}
               className="rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950"
             >
-              {actionBusy ? 'Moving...' : `Move here`}
+              {actionBusy
+                ? folderPickerMode === 'copy'
+                  ? 'Copying...'
+                  : 'Moving...'
+                : folderPickerMode === 'copy'
+                  ? 'Copy here'
+                  : 'Move here'}
             </button>
           </div>
         </div>

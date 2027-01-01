@@ -78,6 +78,22 @@ jobs:
           npm --prefix web ci
           npm --prefix web run build
 
+      - name: Verify production API URL (HTTPS only, no localhost fallback)
+        shell: bash
+        run: |
+          if [[ "$VITE_API_BASE_URL" != https://* ]]; then
+            echo "ERROR: Production installer build requires an https:// API URL, got: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          if [[ "$VITE_API_BASE_URL" == *"localhost"* || "$VITE_API_BASE_URL" == *"127.0.0.1"* ]]; then
+            echo "ERROR: Production installer build must not use localhost/127.0.0.1 API URL: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          grep -rq "$VITE_API_BASE_URL" web/dist/assets/ || {
+            echo "ERROR: Expected API base URL ($VITE_API_BASE_URL) not found in web/dist bundle" >&2
+            exit 1
+          }
+
       - name: Align Tauri CSP with target API host
         shell: bash
         run: |
@@ -125,6 +141,22 @@ jobs:
           npm --prefix web ci
           npm --prefix web run build
 
+      - name: Verify production API URL (HTTPS only, no localhost fallback)
+        shell: bash
+        run: |
+          if [[ "$VITE_API_BASE_URL" != https://* ]]; then
+            echo "ERROR: Production installer build requires an https:// API URL, got: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          if [[ "$VITE_API_BASE_URL" == *"localhost"* || "$VITE_API_BASE_URL" == *"127.0.0.1"* ]]; then
+            echo "ERROR: Production installer build must not use localhost/127.0.0.1 API URL: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          grep -rq "$VITE_API_BASE_URL" web/dist/assets/ || {
+            echo "ERROR: Expected API base URL ($VITE_API_BASE_URL) not found in web/dist bundle" >&2
+            exit 1
+          }
+
       - name: Align Tauri CSP with target API host
         shell: bash
         run: |
@@ -171,6 +203,23 @@ jobs:
         run: |
           npm --prefix web ci
           npm --prefix web run build
+
+      - name: Verify production API URL (HTTPS only, no localhost fallback)
+        env:
+          VITE_API_BASE_URL: ${{ env.NEXORA_BUILD_API_BASE_URL }}
+        run: |
+          if [[ "$VITE_API_BASE_URL" != https://* ]]; then
+            echo "ERROR: Production APK build requires an https:// API URL, got: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          if [[ "$VITE_API_BASE_URL" == *"localhost"* || "$VITE_API_BASE_URL" == *"127.0.0.1"* ]]; then
+            echo "ERROR: Production APK build must not use localhost/127.0.0.1 API URL: $VITE_API_BASE_URL" >&2
+            exit 1
+          fi
+          grep -rq "$VITE_API_BASE_URL" web/dist/assets/ || {
+            echo "ERROR: Expected API base URL ($VITE_API_BASE_URL) not found in web/dist bundle" >&2
+            exit 1
+          }
 
       - name: Sync Capacitor Android project and build debug APK
         working-directory: mobile-capacitor

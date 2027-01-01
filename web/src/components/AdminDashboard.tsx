@@ -43,6 +43,17 @@ export function AdminDashboard() {
     queryFn: () => api.adminAuditLogs(100),
   });
 
+  const { data: backupStatus, refetch: refetchBackupStatus } = useQuery({
+    queryKey: ['admin-backup-status'],
+    queryFn: () => api.adminBackupSyncStatus(),
+    refetchInterval: 10000,
+  });
+
+  const { data: backupDisks = [], refetch: refetchBackupDisks } = useQuery({
+    queryKey: ['admin-backup-disks'],
+    queryFn: () => api.adminBackupSyncDisks(),
+  });
+
   const filteredUsers = useMemo(() => {
     const q = userSearch.trim().toLowerCase();
     if (!q) return users;
@@ -69,6 +80,34 @@ export function AdminDashboard() {
     void refetchOverview();
     void refetchUsers();
     void refetchLogs();
+    void refetchBackupStatus();
+    void refetchBackupDisks();
+  }
+
+  async function updateBackupConfig(payload: {
+    enabled?: boolean;
+    targetMount?: string;
+    schedule?: 'manual' | 'hourly' | 'daily';
+  }) {
+    try {
+      await api.adminUpdateBackupSyncConfig(payload);
+      notify('success', 'External backup sync updated');
+      void refetchBackupStatus();
+      void refetchLogs();
+    } catch (err) {
+      notify('error', 'Backup sync update failed', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function triggerBackup(dryRun: boolean) {
+    try {
+      await api.adminTriggerBackupSync(dryRun);
+      notify('info', dryRun ? 'Dry-run sync queued' : 'Backup sync queued');
+      void refetchBackupStatus();
+      void refetchLogs();
+    } catch (err) {
+      notify('error', 'Could not trigger sync', err instanceof Error ? err.message : undefined);
+    }
   }
 
   async function toggleEnabled(u: UserProfile) {
@@ -120,6 +159,36 @@ export function AdminDashboard() {
       notify('error', 'Password reset failed', err instanceof Error ? err.message : undefined);
     } finally {
       setBusy(false);
+    }
+  }
+
+  async function toggleDiskPolicy() {
+    if (!overview) return;
+    const current = overview.disk.hardReserveEnabled ?? true;
+    const next = !current;
+    try {
+      await api.adminUpdateDiskPolicy(next);
+      notify(
+        next ? 'success' : 'info',
+        next ? 'Hard disk reserve enabled' : 'Disk over-allocation allowed (warning mode)'
+      );
+      void queryClient.invalidateQueries({ queryKey: ['admin-overview'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin-logs'] });
+    } catch (err) {
+      notify('error', 'Failed to update disk policy', err instanceof Error ? err.message : undefined);
+    }
+  }
+
+  async function toggleSsoSetting(field: 'enabled' | 'allowAutoProvision' | 'allowAccountLinkingByEmail') {
+    if (!overview?.sso) return;
+    const nextVal = !overview.sso[field];
+    try {
+      await api.adminUpdateSsoPolicy({ [field]: nextVal });
+      notify('success', 'SSO policy updated');
+      void queryClient.invalidateQueries({ queryKey: ['admin-overview'] });
+      void queryClient.invalidateQueries({ queryKey: ['admin-logs'] });
+    } catch (err) {
+      notify('error', 'Failed to update SSO policy', err instanceof Error ? err.message : undefined);
     }
   }
 
@@ -243,6 +312,253 @@ export function AdminDashboard() {
               <span className="rounded-full bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-0.5 text-xs font-medium text-emerald-300">
                 {overview.db.status}
               </span>
+            </div>
+          </div>
+        )}
+
+        {/* Disk Reserve Policy */}
+        {overview && (
+          <div
+            className={`rounded-2xl border p-4 flex flex-wrap items-center justify-between gap-4 ${
+              overview.disk.lowSpaceWarning
+                ? 'border-rose-500/40 bg-rose-500/10'
+                : overview.disk.hardReserveEnabled === false
+                  ? 'border-amber-500/35 bg-amber-500/10'
+                  : 'border-slate-800/80 bg-[#0d121c]/80'
+            }`}
+          >
+            <div className="min-w-0">
+              <p className="text-xs font-semibold text-white">
+                Disk Headroom Policy:{' '}
+                <span
+                  className={
+                    overview.disk.hardReserveEnabled === false ? 'text-amber-300' : 'text-emerald-300'
+                  }
+                >
+                  {overview.disk.hardReserveEnabled === false ? 'Over-allocation Warning' : 'Hard Reserve'}
+                </span>
+              </p>
+              <p className="text-[11px] text-slate-400 mt-0.5">
+                Reserve: {formatBytes(overview.disk.reserveBytes ?? 0)} · Free: {formatBytes(overview.disk.freeBytes)}
+                {overview.disk.lowSpaceWarning ? ' — Disk space is below reserve!' : ''}
+              </p>
+            </div>
+            <button
+              type="button"
+              onClick={() => void toggleDiskPolicy()}
+              className="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3.5 py-1.5 text-xs font-medium text-slate-200 transition shrink-0"
+            >
+              {overview.disk.hardReserveEnabled === false
+                ? 'Enable hard reserve'
+                : 'Allow over-allocation'}
+            </button>
+          </div>
+        )}
+
+        {/* Storage Category Breakdown */}
+        {overview?.categories && (
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-4 space-y-3">
+            <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">
+              Global Storage Breakdown
+            </h3>
+            <div className="grid grid-cols-2 sm:grid-cols-4 gap-3 text-xs">
+              <div className="rounded-xl border border-slate-800/70 bg-slate-900/50 p-3">
+                <p className="text-slate-400">Images</p>
+                <p className="text-sm font-semibold text-emerald-300 tabular-nums mt-0.5">
+                  {formatBytes(overview.categories.imagesBytes)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-800/70 bg-slate-900/50 p-3">
+                <p className="text-slate-400">Videos</p>
+                <p className="text-sm font-semibold text-violet-300 tabular-nums mt-0.5">
+                  {formatBytes(overview.categories.videosBytes)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-800/70 bg-slate-900/50 p-3">
+                <p className="text-slate-400">Audio</p>
+                <p className="text-sm font-semibold text-pink-300 tabular-nums mt-0.5">
+                  {formatBytes(overview.categories.audioBytes)}
+                </p>
+              </div>
+              <div className="rounded-xl border border-slate-800/70 bg-slate-900/50 p-3">
+                <p className="text-slate-400">Other</p>
+                <p className="text-sm font-semibold text-amber-300 tabular-nums mt-0.5">
+                  {formatBytes(overview.categories.otherBytes)}
+                </p>
+              </div>
+            </div>
+          </div>
+        )}
+
+        {/* SSO Admin Controls */}
+        {overview?.sso && (
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-4 space-y-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  SSO / OIDC Controls ({overview.sso.providerName})
+                </h3>
+                <p className="text-[11px] text-slate-400">
+                  {overview.sso.configured
+                    ? 'Identity provider endpoints configured.'
+                    : 'Configure SSO_* environment variables on the server to enable SSO login.'}
+                </p>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold border ${
+                  overview.sso.configured
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : 'bg-slate-800 border-slate-700 text-slate-400'
+                }`}
+              >
+                {overview.sso.configured ? 'Configured' : 'Not configured'}
+              </span>
+            </div>
+            <div className="flex flex-wrap gap-2">
+              <button
+                type="button"
+                disabled={!overview.sso.configured}
+                onClick={() => void toggleSsoSetting('enabled')}
+                className="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-3 py-1.5 text-xs text-slate-200 transition"
+              >
+                SSO: {overview.sso.enabled ? 'Enabled' : 'Disabled'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void toggleSsoSetting('allowAutoProvision')}
+                className="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-xs text-slate-200 transition"
+              >
+                Auto-provision: {overview.sso.allowAutoProvision ? 'On' : 'Off'}
+              </button>
+              <button
+                type="button"
+                onClick={() => void toggleSsoSetting('allowAccountLinkingByEmail')}
+                className="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-xs text-slate-200 transition"
+              >
+                Email linking: {overview.sso.allowAccountLinkingByEmail ? 'On' : 'Off'}
+              </button>
+            </div>
+          </div>
+        )}
+
+        {/* External HDD / Pendrive Backup Sync */}
+        {backupStatus && (
+          <div className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-4 space-y-4">
+            <div className="flex flex-wrap items-center justify-between gap-3">
+              <div>
+                <h3 className="text-sm font-semibold text-white">
+                  External HDD / Pendrive Backup Sync
+                </h3>
+                <p className="text-[11px] text-slate-400 mt-0.5">
+                  {backupStatus.message || 'Mirrors verified backups via host-side rsync bridge.'}
+                </p>
+              </div>
+              <span
+                className={`rounded-full px-2.5 py-0.5 text-[10px] font-semibold border ${
+                  backupStatus.state === 'Connected'
+                    ? 'bg-emerald-500/15 border-emerald-500/30 text-emerald-300'
+                    : backupStatus.state === 'Syncing'
+                      ? 'bg-sky-500/15 border-sky-500/30 text-sky-300'
+                      : backupStatus.state === 'Error'
+                        ? 'bg-rose-500/15 border-rose-500/30 text-rose-300'
+                        : 'bg-slate-800 border-slate-700 text-slate-300'
+                }`}
+              >
+                {backupStatus.state}
+              </span>
+            </div>
+
+            <div className="grid grid-cols-1 md:grid-cols-3 gap-3 items-end">
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-400">Target external disk</span>
+                <select
+                  value={backupStatus.config.targetMount}
+                  onChange={(e) => void updateBackupConfig({ targetMount: e.target.value })}
+                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="">Select mounted drive...</option>
+                  {backupDisks.map((d) => (
+                    <option key={d.mountPath} value={d.mountPath}>
+                      {d.label} ({d.mountPath} · {d.filesystem || 'fs'} · {formatBytes(d.freeBytes)} free)
+                    </option>
+                  ))}
+                  {backupStatus.config.targetMount &&
+                    !backupDisks.some((d) => d.mountPath === backupStatus.config.targetMount) && (
+                      <option value={backupStatus.config.targetMount}>
+                        {backupStatus.config.targetMount} (disconnected)
+                      </option>
+                    )}
+                </select>
+              </label>
+
+              <label className="block">
+                <span className="text-[11px] font-medium text-slate-400">Schedule preset</span>
+                <select
+                  value={backupStatus.config.schedule}
+                  onChange={(e) =>
+                    void updateBackupConfig({
+                      schedule: e.target.value as 'manual' | 'hourly' | 'daily',
+                    })
+                  }
+                  className="mt-1 w-full rounded-xl border border-slate-700 bg-slate-950 px-3 py-2 text-xs text-white focus:border-sky-500 focus:outline-none"
+                >
+                  <option value="manual">Manual</option>
+                  <option value="hourly">Hourly</option>
+                  <option value="daily">Daily</option>
+                </select>
+              </label>
+
+              <div className="flex items-center gap-2 flex-wrap">
+                <button
+                  type="button"
+                  onClick={() => void refetchBackupDisks()}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-2 text-xs text-slate-200 transition"
+                >
+                  <RefreshCw className="h-3.5 w-3.5" />
+                  Refresh disks
+                </button>
+                <button
+                  type="button"
+                  onClick={() => void updateBackupConfig({ enabled: !backupStatus.config.enabled })}
+                  className={`rounded-xl border px-3 py-2 text-xs font-semibold transition ${
+                    backupStatus.config.enabled
+                      ? 'border-emerald-500/35 bg-emerald-500/15 text-emerald-300'
+                      : 'border-slate-700 bg-slate-900 text-slate-300'
+                  }`}
+                >
+                  {backupStatus.config.enabled ? 'Enabled' : 'Disabled'}
+                </button>
+              </div>
+            </div>
+
+            <div className="flex flex-wrap items-center justify-between gap-3 pt-2 border-t border-slate-800/70">
+              <div className="text-[11px] text-slate-400 tabular-nums space-x-3">
+                <span>
+                  Last sync:{' '}
+                  {backupStatus.lastSyncAt
+                    ? new Date(backupStatus.lastSyncAt).toLocaleString()
+                    : 'Never'}
+                </span>
+                <span>Size: {formatBytes(backupStatus.lastSyncBytes)}</span>
+              </div>
+              <div className="flex items-center gap-2">
+                <button
+                  type="button"
+                  disabled={!backupStatus.config.targetMount}
+                  onClick={() => void triggerBackup(true)}
+                  className="rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 disabled:opacity-50 px-3 py-1.5 text-xs text-slate-200 transition"
+                >
+                  Run Dry-Run
+                </button>
+                <button
+                  type="button"
+                  disabled={!backupStatus.config.targetMount}
+                  onClick={() => void triggerBackup(false)}
+                  className="rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-3.5 py-1.5 text-xs font-semibold text-white transition"
+                >
+                  Sync Now
+                </button>
+              </div>
             </div>
           </div>
         )}

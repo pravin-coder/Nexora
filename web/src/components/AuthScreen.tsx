@@ -1,10 +1,12 @@
-import { useState, type FormEvent } from 'react';
+import { useEffect, useState, type FormEvent } from 'react';
+import { useQuery } from '@tanstack/react-query';
 import {
   Cloud,
   Eye,
   EyeOff,
   HardDrive,
   Lock,
+  LogIn,
   Mail,
   ShieldCheck,
   User as UserIcon,
@@ -24,6 +26,24 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
   const [displayName, setDisplayName] = useState('');
   const [error, setError] = useState('');
   const [loading, setLoading] = useState(false);
+
+  const { data: ssoStatus } = useQuery({
+    queryKey: ['sso-status'],
+    queryFn: () => api.ssoStatus(),
+    staleTime: 60_000,
+    retry: false,
+  });
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const ssoError = params.get('sso_error');
+    if (ssoError) {
+      setError(ssoError);
+      params.delete('sso_error');
+      const next = params.toString();
+      window.history.replaceState({}, '', `${window.location.pathname}${next ? `?${next}` : ''}`);
+    }
+  }, []);
 
   async function handleSubmit(e: FormEvent) {
     e.preventDefault();
@@ -228,6 +248,25 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
                   : 'Create isolated drive'}
             </button>
           </form>
+
+          {ssoStatus?.enabled && (
+            <div className="mt-5 space-y-4">
+              <div className="relative flex items-center">
+                <div className="flex-grow border-t border-slate-800" />
+                <span className="shrink-0 mx-3 text-[10px] uppercase tracking-wider text-slate-500">
+                  Or continue with
+                </span>
+                <div className="flex-grow border-t border-slate-800" />
+              </div>
+              <a
+                href={api.ssoStartUrl()}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 py-2.5 text-xs font-semibold text-slate-100 transition"
+              >
+                <LogIn className="h-4 w-4 text-sky-400" />
+                Continue with {ssoStatus.providerName}
+              </a>
+            </div>
+          )}
 
           <p className="mt-6 text-center text-[11px] text-slate-500">
             Protected with HttpOnly session cookies, rate limiting &amp; per-account isolation.

@@ -93,12 +93,23 @@ public class FileItemRepository {
     }
 
     public List<FileItemRecord> searchByName(String ownerId, String query) {
-        String pattern = "%" + query.trim().toLowerCase() + "%";
+        return searchByName(ownerId, query, false);
+    }
+
+    public List<FileItemRecord> searchByName(String ownerId, String query, boolean trashed) {
+        String pattern = "%" + escapeLikePattern(query.trim().toLowerCase()) + "%";
         return jdbc.query(
-                "SELECT * FROM file_items WHERE owner_id = ? AND trashed = 0 AND LOWER(name) LIKE ? ORDER BY is_folder DESC, updated_at DESC LIMIT 200",
+                "SELECT * FROM file_items WHERE owner_id = ? AND trashed = ? AND LOWER(name) LIKE ? ESCAPE '\\' ORDER BY is_folder DESC, updated_at DESC LIMIT 200",
                 ROW_MAPPER,
-                ownerId, pattern
+                ownerId, trashed ? 1 : 0, pattern
         );
+    }
+
+    private static String escapeLikePattern(String input) {
+        return input
+                .replace("\\", "\\\\")
+                .replace("%", "\\%")
+                .replace("_", "\\_");
     }
 
     public List<FileItemRecord> findChildren(String ownerId, String parentId) {
@@ -119,6 +130,98 @@ public class FileItemRepository {
                 """,
                 ROW_MAPPER,
                 ownerId, limit, offset
+        );
+    }
+
+    public List<FileItemRecord> listAudioTimeline(String ownerId, int limit, int offset) {
+        return jdbc.query("""
+                SELECT * FROM file_items
+                WHERE owner_id = ? AND trashed = 0 AND is_folder = 0
+                  AND mime_type LIKE 'audio/%'
+                ORDER BY updated_at DESC
+                LIMIT ? OFFSET ?
+                """,
+                ROW_MAPPER,
+                ownerId, limit, offset
+        );
+    }
+
+    public long sumFileBytesByOwner(String ownerId) {
+        Long total = jdbc.queryForObject(
+                "SELECT COALESCE(SUM(size_bytes), 0) FROM file_items WHERE owner_id = ? AND is_folder = 0",
+                Long.class,
+                ownerId
+        );
+        return total == null ? 0L : total;
+    }
+
+    public record StorageCategoryBreakdown(
+            long filesCount,
+            long imagesBytes,
+            long videosBytes,
+            long audioBytes,
+            long otherBytes
+    ) {}
+
+    public StorageCategoryBreakdown getStorageBreakdownByOwner(String ownerId) {
+        return jdbc.queryForObject("""
+                SELECT
+                    COUNT(*) AS files_count,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'image/%' THEN size_bytes ELSE 0 END), 0) AS images_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'video/%' THEN size_bytes ELSE 0 END), 0) AS videos_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'audio/%' THEN size_bytes ELSE 0 END), 0) AS audio_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type IS NULL OR (
+                        mime_type NOT LIKE 'image/%' AND mime_type NOT LIKE 'video/%' AND mime_type NOT LIKE 'audio/%'
+                    ) THEN size_bytes ELSE 0 END), 0) AS other_bytes
+                FROM file_items
+                WHERE owner_id = ? AND is_folder = 0
+                """,
+                (rs, rowNum) -> new StorageCategoryBreakdown(
+                        rs.getLong("files_count"),
+                        rs.getLong("images_bytes"),
+                        rs.getLong("videos_bytes"),
+                        rs.getLong("audio_bytes"),
+                        rs.getLong("other_bytes")
+                ),
+                ownerId
+        );
+    }
+
+    public StorageCategoryBreakdown getGlobalStorageBreakdown() {
+        return jdbc.queryForObject("""
+                SELECT
+                    COUNT(*) AS files_count,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'image/%' THEN size_bytes ELSE 0 END), 0) AS images_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'video/%' THEN size_bytes ELSE 0 END), 0) AS videos_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type LIKE 'audio/%' THEN size_bytes ELSE 0 END), 0) AS audio_bytes,
+                    COALESCE(SUM(CASE WHEN mime_type IS NULL OR (
+                        mime_type NOT LIKE 'image/%' AND mime_type NOT LIKE 'video/%' AND mime_type NOT LIKE 'audio/%'
+                    ) THEN size_bytes ELSE 0 END), 0) AS other_bytes
+                FROM file_items
+                WHERE is_folder = 0
+                """,
+                (rs, rowNum) -> new StorageCategoryBreakdown(
+                        rs.getLong("files_count"),
+                        rs.getLong("images_bytes"),
+                        rs.getLong("videos_bytes"),
+                        rs.getLong("audio_bytes"),
+                        rs.getLong("other_bytes")
+                )
+        );
+    }
+
+    public List<FileItemRecord> findAllByOwner(String ownerId, boolean includeTrashed) {
+        if (includeTrashed) {
+            return jdbc.query(
+                    "SELECT * FROM file_items WHERE owner_id = ? ORDER BY is_folder DESC, LOWER(name) ASC",
+                    ROW_MAPPER,
+                    ownerId
+            );
+        }
+        return jdbc.query(
+                "SELECT * FROM file_items WHERE owner_id = ? AND trashed = 0 ORDER BY is_folder DESC, LOWER(name) ASC",
+                ROW_MAPPER,
+                ownerId
         );
     }
 

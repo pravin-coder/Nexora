@@ -13,6 +13,9 @@ import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
 import org.springframework.http.HttpStatus;
 import org.springframework.stereotype.Service;
+import org.springframework.transaction.annotation.Transactional;
+import org.springframework.transaction.support.TransactionSynchronization;
+import org.springframework.transaction.support.TransactionSynchronizationManager;
 import org.springframework.web.multipart.MultipartFile;
 
 import java.io.IOException;
@@ -42,6 +45,8 @@ public class FileService {
     private final StoragePathService storagePathService;
     private final ConcurrencyControlService concurrencyControlService;
     private final ThumbnailService thumbnailService;
+    private final DiskSafetyService diskSafetyService;
+    private final Object parentHierarchyLock = new Object();
 
     public FileService(
             NexoraProperties properties,
@@ -51,7 +56,8 @@ public class FileService {
             AuditLogRepository auditLogRepository,
             StoragePathService storagePathService,
             ConcurrencyControlService concurrencyControlService,
-            ThumbnailService thumbnailService
+            ThumbnailService thumbnailService,
+            DiskSafetyService diskSafetyService
     ) {
         this.properties = properties;
         this.fileItemRepository = fileItemRepository;
@@ -61,11 +67,12 @@ public class FileService {
         this.storagePathService = storagePathService;
         this.concurrencyControlService = concurrencyControlService;
         this.thumbnailService = thumbnailService;
+        this.diskSafetyService = diskSafetyService;
     }
 
     public List<FileItemRecord> list(String ownerId, String parentId, boolean trashed, String search) {
         if (search != null && !search.isBlank()) {
-            return fileItemRepository.searchByName(ownerId, search);
+            return fileItemRepository.searchByName(ownerId, search, trashed);
         }
         if (parentId != null && !parentId.isBlank()) {
             ensureFolderOwned(ownerId, parentId);
@@ -131,6 +138,7 @@ public class FileService {
         if (user.usedBytes() + file.getSize() > user.quotaBytes()) {
             throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Storage quota exceeded");
         }
+        diskSafetyService.checkUploadHeadroom(file.getSize());
 
         String sanitizedName = storagePathService.sanitizeFileName(file.getOriginalFilename());
         String ext = storagePathService.extractSafeExtension(sanitizedName);
@@ -138,6 +146,9 @@ public class FileService {
         String relPath = "files/" + fileId + ext;
 
         try (ConcurrencyControlService.UploadPermit permit = concurrencyControlService.acquireUploadPermit()) {
+            if (parentId != null && !parentId.isBlank()) {
+                ensureFolderOwned(ownerId, parentId);
+            }
             storagePathService.provisionUserRoot(storageUuid);
             Files.createDirectories(storagePathService.getTempDir());
             Path tempFile = Files.createTempFile(storagePathService.getTempDir(), "nx-up-", ".tmp");
@@ -190,7 +201,12 @@ public class FileService {
                         now
                 );
 
-                fileItemRepository.insert(record);
+                synchronized (parentHierarchyLock) {
+                    if (parentId != null && !parentId.isBlank()) {
+                        ensureFolderOwned(ownerId, parentId);
+                    }
+                    fileItemRepository.insert(record);
+                }
                 persisted = true;
                 if (wantsThumb) {
                     thumbnailService.submitThumbnailJob(fileId, storageUuid, relPath);
@@ -237,6 +253,7 @@ public class FileService {
         if (user.usedBytes() + totalSize > user.quotaBytes()) {
             throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Storage quota exceeded");
         }
+        diskSafetyService.checkUploadHeadroom(totalSize);
         if (parentId != null && !parentId.isBlank()) {
             ensureFolderOwned(ownerId, parentId);
         } else {
@@ -271,6 +288,20 @@ public class FileService {
     public UploadSessionRecord getUploadSession(String ownerId, String sessionId) {
         return uploadSessionRepository.findByIdAndOwner(sessionId, ownerId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Upload session not found"));
+    }
+
+    public void cancelUploadSession(String ownerId, String sessionId) {
+        UploadSessionRecord session = uploadSessionRepository.findByIdAndOwner(sessionId, ownerId)
+                .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Upload session not found"));
+        if ("COMPLETED".equals(session.status())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Upload session already completed");
+        }
+        if ("COMPLETING".equals(session.status())) {
+            throw new ApiException(HttpStatus.CONFLICT, "Upload is currently finalizing");
+        }
+        uploadSessionRepository.updateStatusIfCurrent(sessionId, "ACTIVE", "CANCELLED");
+        Path chunkDir = storagePathService.resolveChunkDir(sessionId);
+        cleanupChunkDirectory(chunkDir, session.totalChunks());
     }
 
     public Set<Integer> saveChunk(String ownerId, String sessionId, int index, InputStream data) {
@@ -405,6 +436,9 @@ public class FileService {
             }
             claimedSession = true;
             long lastLeaseRenewMs = System.currentTimeMillis();
+            if (session.parentId() != null && !session.parentId().isBlank()) {
+                ensureFolderOwned(ownerId, session.parentId());
+            }
             storagePathService.provisionUserRoot(storageUuid);
             Files.createDirectories(storagePathService.getTempDir());
 
@@ -452,7 +486,8 @@ public class FileService {
                 );
             }
 
-            // Atomically reserve quota before finalizing the assembled file.
+            // Check disk headroom and atomically reserve quota before finalizing the assembled file.
+            diskSafetyService.checkUploadHeadroom(totalBytes);
             if (!userRepository.tryReserveQuota(ownerId, totalBytes)) {
                 throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Storage quota exceeded");
             }
@@ -491,7 +526,12 @@ public class FileService {
                     now
             );
 
-            fileItemRepository.insert(record);
+            synchronized (parentHierarchyLock) {
+                if (session.parentId() != null && !session.parentId().isBlank()) {
+                    ensureFolderOwned(ownerId, session.parentId());
+                }
+                fileItemRepository.insert(record);
+            }
             uploadSessionRepository.updateStatusIfCurrent(sessionId, "COMPLETING", "COMPLETED");
             completed = true;
             if (wantsThumb) {
@@ -595,23 +635,230 @@ public class FileService {
         return getOwnedItem(ownerId, fileId);
     }
 
+    @Transactional
     public void deleteItem(String ownerId, String storageUuid, String email, String fileId, boolean permanent, String ip) {
-        FileItemRecord item = getOwnedItem(ownerId, fileId);
-        if (!permanent) {
-            if (!item.trashed()) {
-                Instant now = Instant.now();
-                fileItemRepository.setTrashed(fileId, ownerId, true, null, now);
-                if (item.folder()) {
-                    trashDescendantsRecursively(ownerId, item.id(), item.id(), now);
+        synchronized (parentHierarchyLock) {
+            FileItemRecord item = getOwnedItem(ownerId, fileId);
+            if (!permanent) {
+                if (!item.trashed()) {
+                    Instant now = Instant.now();
+                    fileItemRepository.setTrashed(fileId, ownerId, true, null, now);
+                    if (item.folder()) {
+                        trashDescendantsRecursively(ownerId, item.id(), item.id(), now);
+                    }
+                }
+                auditLogRepository.log(ownerId, email, "FILE_TRASH", item.folder() ? "FOLDER" : "FILE",
+                        fileId, item.name(), ip);
+                return;
+            }
+            deleteTreeAtomically(ownerId, storageUuid, item);
+            // Reconcile used_bytes from authoritative DB state after permanent delete.
+            userRepository.setUsedBytes(ownerId, fileItemRepository.sumFileBytesByOwner(ownerId));
+            auditLogRepository.log(ownerId, email, "FILE_DELETE_PERMANENT", item.folder() ? "FOLDER" : "FILE",
+                    fileId, item.name(), ip);
+        }
+    }
+
+    private record CopyPlanEntry(
+            FileItemRecord source,
+            String newId,
+            String destParentId,
+            String destName,
+            Path srcPath,
+            Path srcThumbPath
+    ) {}
+
+    @Transactional
+    public FileItemRecord copyItem(
+            String ownerId,
+            String storageUuid,
+            String email,
+            String fileId,
+            String targetParentId,
+            boolean copyToRoot,
+            String requestedName,
+            String ip
+    ) {
+        FileItemRecord source = getOwnedItem(ownerId, fileId);
+        if (source.trashed()) {
+            throw new ApiException(HttpStatus.CONFLICT, "Cannot copy an item while it is in trash");
+        }
+
+        String destParentId = source.parentId();
+        if (copyToRoot) {
+            destParentId = null;
+        } else if (targetParentId != null && !targetParentId.isBlank()) {
+            ensureFolderOwned(ownerId, targetParentId);
+            if (source.folder()) {
+                if (targetParentId.equals(source.id())) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot copy a folder into itself");
+                }
+                if (isDescendantFolder(ownerId, source.id(), targetParentId)) {
+                    throw new ApiException(HttpStatus.BAD_REQUEST, "Cannot copy a folder into one of its descendants");
                 }
             }
-            auditLogRepository.log(ownerId, email, "FILE_TRASH", item.folder() ? "FOLDER" : "FILE",
-                    fileId, item.name(), ip);
-            return;
+            destParentId = targetParentId;
         }
-        deleteRecursively(ownerId, storageUuid, item);
-        auditLogRepository.log(ownerId, email, "FILE_DELETE_PERMANENT", item.folder() ? "FOLDER" : "FILE",
-                fileId, item.name(), ip);
+
+        boolean sameParent = Objects.equals(destParentId, source.parentId());
+        String copyName = (requestedName != null && !requestedName.isBlank())
+                ? storagePathService.sanitizeFileName(requestedName)
+                : (sameParent ? makeCopyName(source.name(), source.folder()) : source.name());
+
+        // Preflight the entire tree (existence, total byte size, item count, cycles) before writing anything.
+        List<CopyPlanEntry> plan = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        long totalBytes = buildCopyPlan(ownerId, storageUuid, source, destParentId, copyName, plan, visited);
+
+        if (totalBytes > 0) {
+            diskSafetyService.checkUploadHeadroom(totalBytes);
+            if (!userRepository.tryReserveQuota(ownerId, totalBytes)) {
+                throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Storage quota exceeded");
+            }
+        }
+
+        List<Path> createdDiskPaths = new ArrayList<>();
+        boolean committed = false;
+        Instant now = Instant.now();
+        FileItemRecord rootCopy = null;
+
+        try {
+            for (CopyPlanEntry entry : plan) {
+                FileItemRecord src = entry.source();
+                if (src.folder()) {
+                    FileItemRecord folderCopy = new FileItemRecord(
+                            entry.newId(), ownerId, entry.destParentId(), entry.destName(), true, null, 0L,
+                            null, null, "NONE", null, null, false, null, null, now, now
+                    );
+                    fileItemRepository.insert(folderCopy);
+                    if (rootCopy == null) {
+                        rootCopy = folderCopy;
+                    }
+                    continue;
+                }
+
+                String ext = storagePathService.extractSafeExtension(entry.destName());
+                String newRelPath = "files/" + entry.newId() + ext;
+                Path destPath = storagePathService.resolveUserFile(storageUuid, newRelPath);
+                Files.createDirectories(destPath.getParent());
+                Files.copy(entry.srcPath(), destPath, StandardCopyOption.REPLACE_EXISTING);
+                createdDiskPaths.add(destPath);
+
+                String newThumbRelPath = null;
+                String newThumbStatus = src.thumbnailStatus();
+                if (entry.srcThumbPath() != null && Files.exists(entry.srcThumbPath())) {
+                    newThumbRelPath = "thumbs/" + entry.newId() + ".jpg";
+                    Path destThumbPath = storagePathService.resolveUserFile(storageUuid, newThumbRelPath);
+                    Files.createDirectories(destThumbPath.getParent());
+                    Files.copy(entry.srcThumbPath(), destThumbPath, StandardCopyOption.REPLACE_EXISTING);
+                    createdDiskPaths.add(destThumbPath);
+                } else if (src.thumbnailRelPath() != null) {
+                    newThumbStatus = "NONE";
+                }
+
+                FileItemRecord fileCopy = new FileItemRecord(
+                        entry.newId(),
+                        ownerId,
+                        entry.destParentId(),
+                        entry.destName(),
+                        false,
+                        src.mimeType(),
+                        src.sizeBytes(),
+                        newRelPath,
+                        newThumbRelPath,
+                        newThumbStatus,
+                        src.sha256(),
+                        src.takenAt(),
+                        false,
+                        null,
+                        null,
+                        now,
+                        now
+                );
+                fileItemRepository.insert(fileCopy);
+                if (rootCopy == null) {
+                    rootCopy = fileCopy;
+                }
+            }
+
+            auditLogRepository.log(ownerId, email, source.folder() ? "FOLDER_COPY" : "FILE_COPY",
+                    source.folder() ? "FOLDER" : "FILE", rootCopy.id(),
+                    "from=" + source.id() + ", name=" + rootCopy.name() + ", items=" + plan.size(), ip);
+            committed = true;
+            return rootCopy;
+        } catch (ApiException e) {
+            throw e;
+        } catch (IOException | RuntimeException e) {
+            log.error("Recursive copy failed for item {} (owner {}); rolling back {} created blobs",
+                    source.id(), ownerId, createdDiskPaths.size(), e);
+            if (e instanceof ApiException apiEx) {
+                throw apiEx;
+            }
+            throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR, "Failed to duplicate item; all changes were rolled back");
+        } finally {
+            if (!committed) {
+                for (Path created : createdDiskPaths) {
+                    try {
+                        Files.deleteIfExists(created);
+                    } catch (IOException cleanupEx) {
+                        log.warn("Failed to roll back copied blob {}: {}", created, cleanupEx.getMessage());
+                    }
+                }
+                if (totalBytes > 0) {
+                    userRepository.releaseQuota(ownerId, totalBytes);
+                }
+            }
+        }
+    }
+
+    private long buildCopyPlan(
+            String ownerId,
+            String storageUuid,
+            FileItemRecord source,
+            String destParentId,
+            String destName,
+            List<CopyPlanEntry> plan,
+            Set<String> visited
+    ) {
+        if (!visited.add(source.id())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Folder hierarchy contains a cycle");
+        }
+        String newId = UUID.randomUUID().toString();
+        if (source.folder()) {
+            plan.add(new CopyPlanEntry(source, newId, destParentId, destName, null, null));
+            long totalBytes = 0L;
+            List<FileItemRecord> children = fileItemRepository.findChildren(ownerId, source.id());
+            for (FileItemRecord child : children) {
+                if (!child.trashed()) {
+                    totalBytes += buildCopyPlan(ownerId, storageUuid, child, newId, child.name(), plan, visited);
+                }
+            }
+            return totalBytes;
+        }
+
+        if (source.storageRelPath() == null) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "Source file has no stored data: " + source.name());
+        }
+        Path srcPath = storagePathService.resolveUserFile(storageUuid, source.storageRelPath());
+        if (!Files.exists(srcPath)) {
+            throw new ApiException(HttpStatus.NOT_FOUND, "Source file missing on disk: " + source.name());
+        }
+        Path srcThumb = source.thumbnailRelPath() != null
+                ? storagePathService.resolveUserFile(storageUuid, source.thumbnailRelPath())
+                : null;
+        plan.add(new CopyPlanEntry(source, newId, destParentId, destName, srcPath, srcThumb));
+        return Math.max(0L, source.sizeBytes());
+    }
+
+    private String makeCopyName(String originalName, boolean folder) {
+        if (folder) {
+            return originalName + " (copy)";
+        }
+        int dot = originalName.lastIndexOf('.');
+        if (dot > 0 && dot < originalName.length() - 1) {
+            return originalName.substring(0, dot) + " (copy)" + originalName.substring(dot);
+        }
+        return originalName + " (copy)";
     }
 
     private void trashDescendantsRecursively(String ownerId, String currentParentId, String rootTrashedFolderId, Instant timestamp) {
@@ -626,59 +873,131 @@ public class FileService {
         }
     }
 
-    private void deleteRecursively(String ownerId, String storageUuid, FileItemRecord item) {
-        if (item.folder()) {
-            List<FileItemRecord> children = fileItemRepository.findChildren(ownerId, item.id());
-            for (FileItemRecord child : children) {
-                deleteRecursively(ownerId, storageUuid, child);
-            }
-            fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
-            return;
-        }
+    private record QuarantinedArtifact(Path originalPath, Path quarantinedPath, String fileId) {}
 
-        // Quarantine disk artifacts first so a failed DB delete can roll them back without stranding state.
-        Path quarantineDir = storagePathService.getTempDir().resolve("delete-quarantine");
-        Path filePath = item.storageRelPath() != null
-                ? storagePathService.resolveUserFile(storageUuid, item.storageRelPath())
-                : null;
-        Path thumbPath = item.thumbnailRelPath() != null
-                ? storagePathService.resolveUserFile(storageUuid, item.thumbnailRelPath())
-                : null;
-        Path quarantinedFile = null;
-        Path quarantinedThumb = null;
+    private void deleteTreeAtomically(String ownerId, String storageUuid, FileItemRecord root) {
+        // 1. Collect all descendants up front (files first, folders post-order deepest-first).
+        List<FileItemRecord> filesToDelete = new ArrayList<>();
+        List<FileItemRecord> foldersPostOrder = new ArrayList<>();
+        Set<String> visited = new HashSet<>();
+        collectDeletePlan(ownerId, root, filesToDelete, foldersPostOrder, visited);
+
+        // 2. Quarantine every disk artifact before touching any DB row.
+        Path batchDir = storagePathService.getTempDir()
+                .resolve("delete-quarantine")
+                .resolve(UUID.randomUUID().toString());
+        List<QuarantinedArtifact> quarantined = new ArrayList<>();
         boolean dbDeleted = false;
+        boolean syncRegistered = false;
 
         try {
-            if (thumbPath != null && Files.exists(thumbPath)) {
-                Files.createDirectories(quarantineDir);
-                quarantinedThumb = quarantineDir.resolve(item.id() + ".thumb.del");
-                moveReplacing(thumbPath, quarantinedThumb);
-            }
-            if (filePath != null && Files.exists(filePath)) {
-                Files.createDirectories(quarantineDir);
-                quarantinedFile = quarantineDir.resolve(item.id() + ".file.del");
-                moveReplacing(filePath, quarantinedFile);
+            for (FileItemRecord file : filesToDelete) {
+                if (file.thumbnailRelPath() != null) {
+                    Path thumbPath = storagePathService.resolveUserFile(storageUuid, file.thumbnailRelPath());
+                    if (Files.exists(thumbPath)) {
+                        Files.createDirectories(batchDir);
+                        Path qThumb = batchDir.resolve(file.id() + ".thumb.del");
+                        moveReplacing(thumbPath, qThumb);
+                        quarantined.add(new QuarantinedArtifact(thumbPath, qThumb, file.id()));
+                    }
+                }
+                if (file.storageRelPath() != null) {
+                    Path filePath = storagePathService.resolveUserFile(storageUuid, file.storageRelPath());
+                    if (Files.exists(filePath)) {
+                        Files.createDirectories(batchDir);
+                        Path qFile = batchDir.resolve(file.id() + ".file.del");
+                        moveReplacing(filePath, qFile);
+                        quarantined.add(new QuarantinedArtifact(filePath, qFile, file.id()));
+                    }
+                }
             }
 
-            int deleted = fileItemRepository.deleteByIdAndOwner(item.id(), ownerId);
+            // 3. Delete all DB rows only after all disk artifacts are safely quarantined.
+            for (FileItemRecord file : filesToDelete) {
+                fileItemRepository.deleteByIdAndOwner(file.id(), ownerId);
+            }
+            for (FileItemRecord folder : foldersPostOrder) {
+                fileItemRepository.deleteByIdAndOwner(folder.id(), ownerId);
+            }
             dbDeleted = true;
-            if (deleted == 1) {
-                userRepository.releaseQuota(ownerId, item.sizeBytes());
-            } else {
-                log.debug("File {} (owner {}) was already deleted concurrently; skipping quota release", item.id(), ownerId);
+
+            if (TransactionSynchronizationManager.isSynchronizationActive()) {
+                final List<QuarantinedArtifact> txArtifacts = List.copyOf(quarantined);
+                final Path txBatchDir = batchDir;
+                TransactionSynchronizationManager.registerSynchronization(new TransactionSynchronization() {
+                    @Override
+                    public void afterCompletion(int status) {
+                        if (status == STATUS_COMMITTED) {
+                            for (QuarantinedArtifact qa : txArtifacts) {
+                                purgeQuarantinedQuietly(qa.quarantinedPath(), qa.fileId());
+                            }
+                        } else {
+                            for (int i = txArtifacts.size() - 1; i >= 0; i--) {
+                                QuarantinedArtifact qa = txArtifacts.get(i);
+                                restoreQuarantinedQuietly(qa.quarantinedPath(), qa.originalPath());
+                            }
+                        }
+                        try {
+                            if (Files.isDirectory(txBatchDir)) {
+                                Files.deleteIfExists(txBatchDir);
+                            }
+                        } catch (IOException ignoredDirEx) {
+                            log.debug("Could not remove quarantine batch dir {}", txBatchDir, ignoredDirEx);
+                        }
+                    }
+                });
+                syncRegistered = true;
             }
         } catch (IOException e) {
-            log.error("Failed to quarantine stored artifacts for file {} (owner {})", item.id(), ownerId, e);
+            log.error("Failed to quarantine artifacts during permanent delete of {} (owner {})",
+                    root.id(), ownerId, e);
             throw new ApiException(HttpStatus.INTERNAL_SERVER_ERROR,
-                    "Failed to delete stored file from disk; please retry");
+                    "Failed to delete stored files from disk; no data was removed. Please retry.");
+        } catch (RuntimeException e) {
+            log.error("Runtime/database failure during permanent delete of {} (owner {}); restoring {} quarantined artifacts",
+                    root.id(), ownerId, quarantined.size(), e);
+            throw e;
         } finally {
-            if (!dbDeleted) {
-                restoreQuarantinedQuietly(quarantinedFile, filePath);
-                restoreQuarantinedQuietly(quarantinedThumb, thumbPath);
-            } else {
-                purgeQuarantinedQuietly(quarantinedFile, item.id());
-                purgeQuarantinedQuietly(quarantinedThumb, item.id());
+            if (!syncRegistered) {
+                if (!dbDeleted) {
+                    for (int i = quarantined.size() - 1; i >= 0; i--) {
+                        QuarantinedArtifact qa = quarantined.get(i);
+                        restoreQuarantinedQuietly(qa.quarantinedPath(), qa.originalPath());
+                    }
+                } else {
+                    for (QuarantinedArtifact qa : quarantined) {
+                        purgeQuarantinedQuietly(qa.quarantinedPath(), qa.fileId());
+                    }
+                }
+                try {
+                    if (Files.isDirectory(batchDir)) {
+                        Files.deleteIfExists(batchDir);
+                    }
+                } catch (IOException ignoredDirEx) {
+                    log.debug("Could not remove quarantine batch dir {}", batchDir, ignoredDirEx);
+                }
             }
+        }
+    }
+
+    private void collectDeletePlan(
+            String ownerId,
+            FileItemRecord current,
+            List<FileItemRecord> filesToDelete,
+            List<FileItemRecord> foldersPostOrder,
+            Set<String> visited
+    ) {
+        if (!visited.add(current.id())) {
+            return;
+        }
+        if (current.folder()) {
+            List<FileItemRecord> children = fileItemRepository.findChildren(ownerId, current.id());
+            for (FileItemRecord child : children) {
+                collectDeletePlan(ownerId, child, filesToDelete, foldersPostOrder, visited);
+            }
+            foldersPostOrder.add(current);
+        } else {
+            filesToDelete.add(current);
         }
     }
 
@@ -766,11 +1085,20 @@ public class FileService {
         return fileItemRepository.listMediaTimeline(ownerId, safeSize, safePage * safeSize);
     }
 
+    public List<FileItemRecord> listAudio(String ownerId, int page, int size) {
+        int safeSize = Math.min(Math.max(size, 1), 120);
+        int safePage = Math.max(page, 0);
+        return fileItemRepository.listAudioTimeline(ownerId, safeSize, safePage * safeSize);
+    }
+
     private void ensureFolderOwned(String ownerId, String folderId) {
         FileItemRecord folder = fileItemRepository.findByIdAndOwner(folderId, ownerId)
                 .orElseThrow(() -> new ApiException(HttpStatus.NOT_FOUND, "Target folder not found"));
         if (!folder.folder()) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Target parent is not a folder");
+        }
+        if (folder.trashed()) {
+            throw new ApiException(HttpStatus.CONFLICT, "Target folder is in trash. Restore it first.");
         }
     }
 

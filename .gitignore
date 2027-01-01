@@ -40,3 +40,6 @@ mobile-capacitor/android/local.properties
 
 # Tauri generated
 desktop-tauri/src-tauri/target/
+
+# TypeScript build cache
+*.tsbuildinfo

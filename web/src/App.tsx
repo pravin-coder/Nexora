@@ -1,4 +1,4 @@
-import { useCallback, useState } from 'react';
+import { useCallback, useEffect, useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Cloud,
@@ -7,7 +7,11 @@ import {
   KeyRound,
   LogOut,
   Menu,
+  Moon,
+  Music,
+  Settings,
   Shield,
+  Sun,
   Trash2,
   X,
 } from 'lucide-react';
@@ -15,12 +19,26 @@ import { api, formatBytes, type UserProfile } from './lib/api';
 import { AuthScreen } from './components/AuthScreen';
 import { DriveView } from './components/DriveView';
 import { PhotosView } from './components/PhotosView';
+import { AudioView } from './components/AudioView';
+import { SettingsView } from './components/SettingsView';
 import { AdminDashboard } from './components/AdminDashboard';
 import { Modal } from './components/Modal';
 import { useToast } from './components/Toast';
 import { UploadQueueProvider } from './components/UploadQueue';
 
-type Tab = 'drive' | 'photos' | 'trash' | 'admin';
+type Tab = 'drive' | 'photos' | 'audio' | 'trash' | 'settings' | 'admin';
+
+const THEME_STORAGE_KEY = 'nexora_theme';
+
+function readInitialTheme(): 'dark' | 'light' {
+  try {
+    const saved = localStorage.getItem(THEME_STORAGE_KEY);
+    if (saved === 'light' || saved === 'dark') return saved;
+  } catch {
+    // ignore storage restrictions
+  }
+  return 'dark';
+}
 
 export default function App() {
   const queryClient = useQueryClient();
@@ -29,6 +47,17 @@ export default function App() {
   const [tab, setTab] = useState<Tab>('drive');
   const [sidebarOpen, setSidebarOpen] = useState(false);
   const [localUser, setLocalUser] = useState<UserProfile | null>(null);
+  const [theme, setTheme] = useState<'dark' | 'light'>(readInitialTheme);
+  const [uploadConcurrency, setUploadConcurrency] = useState<number>(1);
+
+  useEffect(() => {
+    document.documentElement.dataset.theme = theme;
+    try {
+      localStorage.setItem(THEME_STORAGE_KEY, theme);
+    } catch {
+      // ignore storage errors
+    }
+  }, [theme]);
 
   // Account security modal
   const [passwordModalOpen, setPasswordModalOpen] = useState(false);
@@ -46,6 +75,31 @@ export default function App() {
 
   const user = localUser ?? fetchedUser ?? null;
 
+  const { data: userSettings } = useQuery({
+    queryKey: ['settings'],
+    queryFn: () => api.getSettings(),
+    enabled: user !== null,
+    staleTime: 60_000,
+  });
+
+  useEffect(() => {
+    if (!userSettings) return;
+    setTheme(userSettings.theme);
+    setUploadConcurrency(userSettings.uploadConcurrency);
+  }, [userSettings]);
+
+  const toggleThemeQuick = useCallback(() => {
+    const next: 'dark' | 'light' = theme === 'dark' ? 'light' : 'dark';
+    setTheme(next);
+    if (user) {
+      void api.updateSettings({ theme: next }).then((updated) => {
+        queryClient.setQueryData(['settings'], updated);
+      }).catch(() => {
+        // Keep local theme choice even if offline.
+      });
+    }
+  }, [theme, user, queryClient]);
+
   const refreshUser = useCallback(async () => {
     try {
       const updated = await api.me();
@@ -58,6 +112,7 @@ export default function App() {
   const handleFileUploaded = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['files'] });
     void queryClient.invalidateQueries({ queryKey: ['photos'] });
+    void queryClient.invalidateQueries({ queryKey: ['audio'] });
     void refreshUser();
   }, [queryClient, refreshUser]);
 
@@ -133,7 +188,7 @@ export default function App() {
     user.quotaBytes > 0 ? Math.min(100, Math.round((user.usedBytes / user.quotaBytes) * 100)) : 0;
 
   return (
-    <UploadQueueProvider onFileUploaded={handleFileUploaded}>
+    <UploadQueueProvider onFileUploaded={handleFileUploaded} maxConcurrency={uploadConcurrency}>
       <div className="h-screen flex flex-col md:flex-row nx-canvas text-slate-100 overflow-hidden">
         {/* Mobile Header */}
         <header className="md:hidden flex items-center justify-between px-4 py-3 nx-safe-top border-b border-slate-800/80 bg-[#0b0f18]/90 backdrop-blur shrink-0">
@@ -149,7 +204,14 @@ export default function App() {
             <Cloud className="h-5 w-5 text-sky-400" />
             <span className="text-sm font-bold text-white">Nexora</span>
           </div>
-          <span className="w-8" aria-hidden="true" />
+          <button
+            type="button"
+            onClick={toggleThemeQuick}
+            className="rounded-xl p-1.5 text-slate-300 hover:bg-slate-800 hover:text-white transition"
+            aria-label={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+          >
+            {theme === 'dark' ? <Sun className="h-4 w-4 text-amber-400" /> : <Moon className="h-4 w-4 text-sky-500" />}
+          </button>
         </header>
 
         {/* Mobile Backdrop */}
@@ -201,19 +263,31 @@ export default function App() {
                   active={tab === 'drive'}
                   onClick={() => selectTab('drive')}
                   icon={<HardDrive className="h-4 w-4" />}
-                  label="My Drive"
+                  label="Files / Drive"
                 />
                 <NavButton
                   active={tab === 'photos'}
                   onClick={() => selectTab('photos')}
                   icon={<ImageIcon className="h-4 w-4" />}
-                  label="Photos"
+                  label="Photos / Videos"
+                />
+                <NavButton
+                  active={tab === 'audio'}
+                  onClick={() => selectTab('audio')}
+                  icon={<Music className="h-4 w-4" />}
+                  label="Audio"
                 />
                 <NavButton
                   active={tab === 'trash'}
                   onClick={() => selectTab('trash')}
                   icon={<Trash2 className="h-4 w-4" />}
                   label="Trash"
+                />
+                <NavButton
+                  active={tab === 'settings'}
+                  onClick={() => selectTab('settings')}
+                  icon={<Settings className="h-4 w-4" />}
+                  label="Settings"
                 />
               </div>
             </div>
@@ -265,7 +339,15 @@ export default function App() {
               </div>
             </div>
 
-            <div className="grid grid-cols-2 gap-1.5">
+            <div className="grid grid-cols-3 gap-1.5">
+              <button
+                type="button"
+                onClick={toggleThemeQuick}
+                className="flex items-center justify-center gap-1 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-medium text-slate-300 transition"
+                title={theme === 'dark' ? 'Switch to light mode' : 'Switch to dark mode'}
+              >
+                {theme === 'dark' ? <Sun className="h-3.5 w-3.5 text-amber-400" /> : <Moon className="h-3.5 w-3.5 text-sky-500" />}
+              </button>
               <button
                 type="button"
                 onClick={() => {
@@ -274,18 +356,18 @@ export default function App() {
                   setConfirmPassword('');
                   setPasswordModalOpen(true);
                 }}
-                className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-medium text-slate-300 transition"
+                className="flex items-center justify-center gap-1 rounded-xl border border-slate-800 bg-slate-900 hover:bg-slate-800 py-1.5 text-[11px] font-medium text-slate-300 transition"
+                title="Security"
               >
-                <KeyRound className="h-3 w-3" />
-                Security
+                <KeyRound className="h-3.5 w-3.5" />
               </button>
               <button
                 type="button"
                 onClick={() => void handleLogout()}
-                className="flex items-center justify-center gap-1.5 rounded-xl border border-slate-800 bg-slate-900 hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-200 py-1.5 text-[11px] font-medium text-slate-300 transition"
+                className="flex items-center justify-center gap-1 rounded-xl border border-slate-800 bg-slate-900 hover:bg-rose-500/15 hover:border-rose-500/30 hover:text-rose-200 py-1.5 text-[11px] font-medium text-slate-300 transition"
+                title="Sign out"
               >
-                <LogOut className="h-3 w-3" />
-                Sign out
+                <LogOut className="h-3.5 w-3.5" />
               </button>
             </div>
           </div>
@@ -296,6 +378,23 @@ export default function App() {
           {tab === 'drive' && <DriveView onUserStatsChange={refreshUser} />}
           {tab === 'trash' && <DriveView trashed onUserStatsChange={refreshUser} />}
           {tab === 'photos' && <PhotosView />}
+          {tab === 'audio' && <AudioView />}
+          {tab === 'settings' && (
+            <SettingsView
+              user={user}
+              theme={theme}
+              onThemeChange={setTheme}
+              uploadConcurrency={uploadConcurrency}
+              onUploadConcurrencyChange={setUploadConcurrency}
+              onOpenSecurityModal={() => {
+                setCurrentPassword('');
+                setNewPassword('');
+                setConfirmPassword('');
+                setPasswordModalOpen(true);
+              }}
+              onLogoutAll={() => void handleLogoutAll()}
+            />
+          )}
           {tab === 'admin' && user.role === 'ROLE_ADMIN' && <AdminDashboard />}
         </main>
       </div>

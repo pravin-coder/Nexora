@@ -102,6 +102,13 @@ public class UserRepository {
         }
     }
 
+    public void setUsedBytes(String userId, long usedBytes) {
+        jdbc.update(
+                "UPDATE users SET used_bytes = ?, updated_at = ? WHERE id = ?",
+                Math.max(0L, usedBytes), Instant.now().toString(), userId
+        );
+    }
+
     public void updateQuotaAndEnabled(String userId, Long quotaBytes, Boolean enabled) {
         if (quotaBytes != null) {
             jdbc.update(

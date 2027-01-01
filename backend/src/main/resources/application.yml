@@ -54,12 +54,15 @@ management:
 nexora:
   storage-root: ${STORAGE_ROOT:./data/storage}
   temp-dir: ${APP_TEMP_DIR:./data/tmp}
+  backup-sync-dir: ${BACKUP_SYNC_DIR:./data/backup-sync}
   public-base-url: ${PUBLIC_BASE_URL:https://homeserver.tail9f57bb.ts.net}
   cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://homeserver.tail9f57bb.ts.net,http://localhost:5173,http://tauri.localhost,https://tauri.localhost,capacitor://localhost,http://localhost,https://localhost}
   default-user-quota-bytes: ${DEFAULT_USER_QUOTA_BYTES:21474836480}
   max-file-size-bytes: ${MAX_FILE_SIZE:524288000}
   upload-chunk-size-bytes: ${UPLOAD_CHUNK_SIZE:5242880}
-  max-concurrent-uploads: ${MAX_CONCURRENT_UPLOADS:4}
+  disk-reserve-bytes: ${DISK_RESERVE_BYTES:5368709120}
+  hard-disk-reserve: ${HARD_DISK_RESERVE:true}
+  max-concurrent-uploads: ${MAX_CONCURRENT_UPLOADS:2}
   upload-queue-capacity: ${UPLOAD_QUEUE_CAPACITY:16}
   upload-acquire-timeout-ms: ${UPLOAD_ACQUIRE_TIMEOUT_MS:3000}
   max-thumbnail-workers: ${MAX_THUMBNAIL_WORKERS:2}
@@ -78,6 +81,20 @@ nexora:
   bootstrap-admin:
     email: ${ADMIN_EMAIL:}
     password: ${ADMIN_PASSWORD:}
+  sso:
+    enabled: ${SSO_ENABLED:false}
+    provider-name: ${SSO_PROVIDER_NAME:Single Sign-On}
+    issuer-url: ${SSO_ISSUER_URL:}
+    authorization-endpoint: ${SSO_AUTHORIZATION_ENDPOINT:}
+    token-endpoint: ${SSO_TOKEN_ENDPOINT:}
+    userinfo-endpoint: ${SSO_USERINFO_ENDPOINT:}
+    client-id: ${SSO_CLIENT_ID:}
+    client-secret: ${SSO_CLIENT_SECRET:}
+    redirect-uri: ${SSO_REDIRECT_URI:}
+    scopes: ${SSO_SCOPES:openid profile email}
+    allow-auto-provision: ${SSO_ALLOW_AUTO_PROVISION:true}
+    # Disabled by default; even when enabled, email_verified=true is strictly required before linking.
+    allow-account-linking-by-email: ${SSO_ALLOW_LINKING_BY_EMAIL:false}
 
 logging:
   level:

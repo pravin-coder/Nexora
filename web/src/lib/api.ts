@@ -30,8 +30,66 @@ export interface FileItem {
   updatedAt: string;
 }
 
+export interface UserSettings {
+  theme: 'dark' | 'light';
+  uploadConcurrency: number;
+  notificationsEnabled: boolean;
+  storage: {
+    usedBytes: number;
+    quotaBytes: number;
+    filesCount: number;
+    imagesBytes: number;
+    videosBytes: number;
+    audioBytes: number;
+    otherBytes: number;
+  };
+}
+
+export interface SsoStatus {
+  enabled: boolean;
+  configured: boolean;
+  providerName: string;
+  allowAutoProvision: boolean;
+  allowAccountLinkingByEmail: boolean;
+}
+
+export interface ExternalDisk {
+  name: string;
+  label: string;
+  uuid: string;
+  filesystem: string;
+  mountPath: string;
+  size: string;
+  totalBytes: number;
+  freeBytes: number;
+  transport: string;
+  removable: boolean;
+}
+
+export interface ExternalBackupStatus {
+  state: 'Connected' | 'Disconnected' | 'Syncing' | 'Error' | 'Disabled' | string;
+  message: string;
+  targetMount: string;
+  lastSyncBytes: number;
+  lastSyncAt: string | null;
+  updatedAt: string | null;
+  config: {
+    enabled: boolean;
+    targetMount: string;
+    schedule: 'manual' | 'hourly' | 'daily' | string;
+    updatedAt: string | null;
+  };
+}
+
 export interface AdminOverview {
   users: { total: number; totalUsedBytes: number; totalFiles: number };
+  categories?: {
+    imagesBytes: number;
+    videosBytes: number;
+    audioBytes: number;
+    otherBytes: number;
+  };
+  sso?: SsoStatus;
   uploads: { active: number; maxConcurrent: number; waiting: number; rejected: number; activeChunkSessions: number };
   thumbnails: {
     activeWorkers: number;
@@ -42,7 +100,14 @@ export interface AdminOverview {
     failed: number;
     rejected: number;
   };
-  disk: { totalBytes: number; freeBytes: number; usedBytes: number };
+  disk: {
+    totalBytes: number;
+    freeBytes: number;
+    usedBytes: number;
+    reserveBytes?: number;
+    hardReserveEnabled?: boolean;
+    lowSpaceWarning?: boolean;
+  };
   jvm: { usedMemoryBytes: number; maxMemoryBytes: number; availableProcessors: number; uptimeSeconds: number };
   db: { status: string; engine: string };
 }
@@ -70,6 +135,7 @@ interface UploadSessionInfo {
   id: string;
   parentId?: string | null;
   fileName?: string;
+  mimeType?: string | null;
   totalSize: number;
   totalChunks: number;
   uploadedChunks: string;
@@ -118,41 +184,112 @@ function parseChunkIndexes(raw: string | null | undefined): Set<number> {
   return set;
 }
 
-const FINGERPRINT_WINDOW_BYTES = 64 * 1024; // 64 KiB per sampled window
-const FINGERPRINT_MAX_WINDOWS = 16; // Up to 16 evenly spaced windows across the entire file (1 MiB max)
+const FULL_HASH_SLICE_BYTES = 4 * 1024 * 1024; // 4 MiB sequential slices
+const WEB_CRYPTO_DIRECT_LIMIT = 64 * 1024 * 1024; // 64 MiB single-shot WebCrypto limit
 
-async function computeFileContentFingerprint(file: File): Promise<string> {
-  const size = file.size;
-  const parts: Uint8Array[] = [new TextEncoder().encode(`nx-fp-v2:${size}:`)];
+const SHA256_K = new Uint32Array([
+  0x428a2f98, 0x71374491, 0xb5c0fbcf, 0xe9b5dba5, 0x3956c25b, 0x59f111f1, 0x923f82a4, 0xab1c5ed5,
+  0xd807aa98, 0x12835b01, 0x243185be, 0x550c7dc3, 0x72be5d74, 0x80deb1fe, 0x9bdc06a7, 0xc19bf174,
+  0xe49b69c1, 0xefbe4786, 0x0fc19dc6, 0x240ca1cc, 0x2de92c6f, 0x4a7484aa, 0x5cb0a9dc, 0x76f988da,
+  0x983e5152, 0xa831c66d, 0xb00327c8, 0xbf597fc7, 0xc6e00bf3, 0xd5a79147, 0x06ca6351, 0x14292967,
+  0x27b70a85, 0x2e1b2138, 0x4d2c6dfc, 0x53380d13, 0x650a7354, 0x766a0abb, 0x81c2c92e, 0x92722c85,
+  0xa2bfe8a1, 0xa81a664b, 0xc24b8b70, 0xc76c51a3, 0xd192e819, 0xd6990624, 0xf40e3585, 0x106aa070,
+  0x19a4c116, 0x1e376c08, 0x2748774c, 0x34b0bcb5, 0x391c0cb3, 0x4ed8aa4a, 0x5b9cca4f, 0x682e6ff3,
+  0x748f82ee, 0x78a5636f, 0x84c87814, 0x8cc70208, 0x90befffa, 0xa4506ceb, 0xbef9a3f7, 0xc67178f2,
+]);
 
-  if (size <= FINGERPRINT_WINDOW_BYTES * FINGERPRINT_MAX_WINDOWS) {
-    // Small/medium files: read entire file content for an exact digest.
-    parts.push(new Uint8Array(await file.slice(0, size).arrayBuffer()));
-  } else {
-    // Large files: sample evenly spaced windows spanning the full file length.
-    const maxOffset = size - FINGERPRINT_WINDOW_BYTES;
-    const offsets = new Set<number>();
-    for (let i = 0; i < FINGERPRINT_MAX_WINDOWS; i++) {
-      offsets.add(Math.floor((maxOffset * i) / (FINGERPRINT_MAX_WINDOWS - 1)));
+/**
+ * Pure incremental SHA-256 hasher so even 500 MiB files can be hashed completely
+ * in 4 MiB slices without loading the full file into memory.
+ */
+class IncrementalSha256 {
+  private h = new Uint32Array([
+    0x6a09e667, 0xbb67ae85, 0x3c6ef372, 0xa54ff53a,
+    0x510e527f, 0x9b05688c, 0x1f83d9ab, 0x5be0cd19,
+  ]);
+  private buffer = new Uint8Array(64);
+  private bufferLen = 0;
+  private totalBytes = 0;
+  private w = new Uint32Array(64);
+
+  update(chunk: Uint8Array): void {
+    this.totalBytes += chunk.length;
+    let offset = 0;
+    if (this.bufferLen > 0) {
+      const need = 64 - this.bufferLen;
+      const take = Math.min(need, chunk.length);
+      this.buffer.set(chunk.subarray(0, take), this.bufferLen);
+      this.bufferLen += take;
+      offset += take;
+      if (this.bufferLen === 64) {
+        this.processBlock(this.buffer, 0);
+        this.bufferLen = 0;
+      }
     }
-    const sortedOffsets = Array.from(offsets).sort((a, b) => a - b);
-    for (const offset of sortedOffsets) {
-      parts.push(new TextEncoder().encode(`@${offset}:`));
-      parts.push(new Uint8Array(await file.slice(offset, offset + FINGERPRINT_WINDOW_BYTES).arrayBuffer()));
+    while (offset + 64 <= chunk.length) {
+      this.processBlock(chunk, offset);
+      offset += 64;
+    }
+    if (offset < chunk.length) {
+      this.buffer.set(chunk.subarray(offset), 0);
+      this.bufferLen = chunk.length - offset;
     }
   }
 
-  let totalLen = 0;
-  for (const p of parts) totalLen += p.length;
-  const combined = new Uint8Array(totalLen);
-  let pos = 0;
-  for (const p of parts) {
-    combined.set(p, pos);
-    pos += p.length;
+  digestHex(): string {
+    const bitLen = BigInt(this.totalBytes) * 8n;
+    const pad = new Uint8Array(this.bufferLen < 56 ? 64 - this.bufferLen : 128 - this.bufferLen);
+    pad[0] = 0x80;
+    const view = new DataView(pad.buffer);
+    view.setUint32(pad.length - 8, Number((bitLen >> 32n) & 0xffffffffn), false);
+    view.setUint32(pad.length - 4, Number(bitLen & 0xffffffffn), false);
+    this.update(pad);
+
+    let hex = '';
+    for (let i = 0; i < 8; i++) {
+      hex += this.h[i].toString(16).padStart(8, '0');
+    }
+    return hex;
   }
 
-  if (typeof globalThis.crypto?.subtle?.digest === 'function') {
-    const digest = await globalThis.crypto.subtle.digest('SHA-256', combined);
+  private processBlock(data: Uint8Array, offset: number): void {
+    const w = this.w;
+    for (let i = 0; i < 16; i++) {
+      const j = offset + i * 4;
+      w[i] = ((data[j] << 24) | (data[j + 1] << 16) | (data[j + 2] << 8) | data[j + 3]) >>> 0;
+    }
+    for (let i = 16; i < 64; i++) {
+      const s0 = (((w[i - 15] >>> 7) | (w[i - 15] << 25)) ^ ((w[i - 15] >>> 18) | (w[i - 15] << 14)) ^ (w[i - 15] >>> 3)) >>> 0;
+      const s1 = (((w[i - 2] >>> 17) | (w[i - 2] << 15)) ^ ((w[i - 2] >>> 19) | (w[i - 2] << 13)) ^ (w[i - 2] >>> 10)) >>> 0;
+      w[i] = (w[i - 16] + s0 + w[i - 7] + s1) >>> 0;
+    }
+
+    let [a, b, c, d, e, f, g, hh] = this.h;
+    for (let i = 0; i < 64; i++) {
+      const S1 = (((e >>> 6) | (e << 26)) ^ ((e >>> 11) | (e << 21)) ^ ((e >>> 25) | (e << 7))) >>> 0;
+      const ch = ((e & f) ^ (~e & g)) >>> 0;
+      const temp1 = (hh + S1 + ch + SHA256_K[i] + w[i]) >>> 0;
+      const S0 = (((a >>> 2) | (a << 30)) ^ ((a >>> 13) | (a << 19)) ^ ((a >>> 22) | (a << 10))) >>> 0;
+      const maj = ((a & b) ^ (a & c) ^ (b & c)) >>> 0;
+      const temp2 = (S0 + maj) >>> 0;
+      hh = g; g = f; f = e; e = (d + temp1) >>> 0;
+      d = c; c = b; b = a; a = (temp1 + temp2) >>> 0;
+    }
+    this.h[0] = (this.h[0] + a) >>> 0;
+    this.h[1] = (this.h[1] + b) >>> 0;
+    this.h[2] = (this.h[2] + c) >>> 0;
+    this.h[3] = (this.h[3] + d) >>> 0;
+    this.h[4] = (this.h[4] + e) >>> 0;
+    this.h[5] = (this.h[5] + f) >>> 0;
+    this.h[6] = (this.h[6] + g) >>> 0;
+    this.h[7] = (this.h[7] + hh) >>> 0;
+  }
+}
+
+export async function computeFileContentFingerprint(file: Blob): Promise<string> {
+  if (file.size <= WEB_CRYPTO_DIRECT_LIMIT && typeof globalThis.crypto?.subtle?.digest === 'function') {
+    const buf = await file.arrayBuffer();
+    const digest = await globalThis.crypto.subtle.digest('SHA-256', buf);
     const bytes = new Uint8Array(digest);
     let hex = '';
     for (let i = 0; i < bytes.length; i++) {
@@ -161,19 +298,38 @@ async function computeFileContentFingerprint(file: File): Promise<string> {
     return hex;
   }
 
-  // Fallback non-crypto 128-bit fingerprint for insecure contexts where SubtleCrypto is unavailable.
-  let h1 = 0x811c9dc5;
-  let h2 = 0x01000193;
-  let h3 = 0x9e3779b9;
-  let h4 = 0x85ebca6b;
-  for (let i = 0; i < combined.length; i++) {
-    const b = combined[i];
-    h1 = Math.imul(h1 ^ b, 0x01000193) >>> 0;
-    h2 = Math.imul(h2 ^ b ^ (i & 0xff), 0x85ebca6b) >>> 0;
-    h3 = Math.imul(h3 ^ b ^ ((i >>> 8) & 0xff), 0xc2b2ae35) >>> 0;
-    h4 = Math.imul(h4 ^ b ^ ((i >>> 16) & 0xff), 0x27d4eb2f) >>> 0;
+  // Stream the ENTIRE file sequentially in 4 MiB slices so distinct large files can never collide.
+  const hasher = new IncrementalSha256();
+  for (let offset = 0; offset < file.size; offset += FULL_HASH_SLICE_BYTES) {
+    const end = Math.min(file.size, offset + FULL_HASH_SLICE_BYTES);
+    const slice = new Uint8Array(await file.slice(offset, end).arrayBuffer());
+    hasher.update(slice);
   }
-  return [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, '0')).join('');
+  return hasher.digestHex();
+}
+
+export function buildUploadFingerprint(
+  parentId: string | null,
+  file: Pick<File, 'name' | 'size' | 'type' | 'lastModified'>,
+  fullSha256: string
+): string {
+  return `v3:${parentId ?? 'root'}:${file.name}:${file.size}:${file.type || 'application/octet-stream'}:${file.lastModified}:${fullSha256}`;
+}
+
+export function matchesUploadSession(
+  existing: Pick<UploadSessionInfo, 'parentId' | 'fileName' | 'mimeType' | 'totalSize' | 'totalChunks' | 'expiresAt'>,
+  parentId: string | null,
+  file: Pick<File, 'name' | 'size' | 'type'>,
+  totalChunks: number
+): boolean {
+  const notExpired = Date.parse(existing.expiresAt) > Date.now();
+  if (!notExpired) return false;
+  if ((existing.parentId ?? null) !== (parentId ?? null)) return false;
+  if (existing.totalSize !== file.size) return false;
+  if (existing.totalChunks !== totalChunks) return false;
+  if (existing.fileName !== undefined && existing.fileName !== file.name) return false;
+  if (existing.mimeType && file.type && existing.mimeType !== file.type) return false;
+  return true;
 }
 
 export class HttpError extends Error {
@@ -316,7 +472,32 @@ function uploadMultipartWithProgress(
   });
 }
 
-export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
+export function resolveAndValidateApiBaseUrl(raw: string | undefined, isProd: boolean): string {
+  const normalized = raw?.trim().replace(/\/$/, '') ?? '';
+  if (!normalized) {
+    return '';
+  }
+  if (isProd) {
+    let parsed: URL;
+    try {
+      parsed = new URL(normalized);
+    } catch {
+      throw new Error(`Invalid production API base URL: ${normalized}`);
+    }
+    if (parsed.protocol !== 'https:') {
+      throw new Error(`Production API base URL must use https:// (got ${parsed.protocol})`);
+    }
+    if (parsed.hostname === 'localhost' || parsed.hostname === '127.0.0.1' || parsed.hostname === '::1') {
+      throw new Error(`Production API base URL must not point to localhost (${parsed.hostname})`);
+    }
+  }
+  return normalized;
+}
+
+export const API_BASE_URL = resolveAndValidateApiBaseUrl(
+  import.meta.env.VITE_API_BASE_URL as string | undefined,
+  Boolean(import.meta.env.PROD)
+);
 
 /**
  * Native shells (Tauri / Capacitor) cannot rely on cross-origin HttpOnly cookies and use Bearer tokens.
@@ -617,10 +798,10 @@ export const api = {
       throw lastError instanceof Error ? lastError : new Error(`Failed to upload ${file.name}`);
     }
 
-    // Resumable chunked upload with content fingerprint, session reuse, and exponential backoff retries
+    // Resumable chunked upload with full SHA-256 content digest, strict session match, and backoff retries
     const totalChunks = Math.ceil(file.size / CHUNK_SIZE_BYTES);
     const contentFingerprint = await computeFileContentFingerprint(file);
-    const fingerprint = `${parentId ?? 'root'}:${file.name}:${file.size}:${file.lastModified}:${contentFingerprint}`;
+    const fingerprint = buildUploadFingerprint(parentId, file, contentFingerprint);
     let sessionId: string | null = null;
     let completedChunks = new Set<number>();
 
@@ -628,14 +809,7 @@ export const api = {
     if (savedId) {
       try {
         const existing = await request<UploadSessionInfo>(`/api/v1/uploads/${savedId}`, { signal });
-        const notExpired = Date.parse(existing.expiresAt) > Date.now();
-        if (
-          existing.status === 'ACTIVE' &&
-          notExpired &&
-          (existing.parentId ?? null) === (parentId ?? null) &&
-          existing.totalSize === file.size &&
-          existing.totalChunks === totalChunks
-        ) {
+        if (existing.status === 'ACTIVE' && matchesUploadSession(existing, parentId, file, totalChunks)) {
           sessionId = existing.id;
           completedChunks = parseChunkIndexes(existing.uploadedChunks);
           if (completedChunks.size > 0) {
@@ -644,7 +818,7 @@ export const api = {
               `Resuming (${completedChunks.size}/${totalChunks} chunks)...`
             );
           }
-        } else if (existing.status === 'COMPLETED') {
+        } else if (existing.status === 'COMPLETED' && matchesUploadSession(existing, parentId, file, totalChunks)) {
           const item = await request<FileItem>(`/api/v1/uploads/${savedId}/complete`, {
             method: 'POST',
             signal,
@@ -656,7 +830,13 @@ export const api = {
           removeUploadSessionId(fingerprint);
         }
       } catch (err) {
-        if (err instanceof DOMException && err.name === 'AbortError') throw err;
+        if (err instanceof DOMException && err.name === 'AbortError') {
+          if (sessionId) {
+            void api.cancelUploadSession(sessionId);
+            removeUploadSessionId(fingerprint);
+          }
+          throw err;
+        }
         if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
           removeUploadSessionId(fingerprint);
         }
@@ -774,6 +954,14 @@ export const api = {
     throw lastCompleteErr instanceof Error ? lastCompleteErr : new Error('Failed to assemble uploaded file');
   },
 
+  async cancelUploadSession(sessionId: string): Promise<void> {
+    try {
+      await request<void>(`/api/v1/uploads/${sessionId}`, { method: 'DELETE' }, false);
+    } catch {
+      // Best-effort server cleanup on client cancel
+    }
+  },
+
   renameItem(id: string, name: string): Promise<FileItem> {
     return request<FileItem>(`/api/v1/files/${id}`, {
       method: 'PATCH',
@@ -785,6 +973,15 @@ export const api = {
     return request<FileItem>(`/api/v1/files/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(parentId ? { parentId } : { moveToRoot: true }),
+    });
+  },
+
+  copyItem(id: string, parentId: string | null, name?: string): Promise<FileItem> {
+    return request<FileItem>(`/api/v1/files/${id}/copy`, {
+      method: 'POST',
+      body: JSON.stringify(
+        parentId ? { parentId, name } : { copyToRoot: true, name }
+      ),
     });
   },
 
@@ -802,6 +999,10 @@ export const api = {
 
   listPhotos(page = 0, size = 60): Promise<FileItem[]> {
     return request<FileItem[]>(`/api/v1/photos?page=${page}&size=${size}`);
+  },
+
+  listAudio(page = 0, size = 60): Promise<FileItem[]> {
+    return request<FileItem[]>(`/api/v1/audio?page=${page}&size=${size}`);
   },
 
   /** Cookie-auth URL (same-origin web). In Bearer mode, prefer `resolveMediaUrl` / `triggerDownload`. */
@@ -897,8 +1098,113 @@ export const api = {
     });
   },
 
+  adminUpdateDiskPolicy(hardReserveEnabled: boolean): Promise<AdminOverview['disk']> {
+    return request<AdminOverview['disk']>('/api/v1/admin/settings/disk-policy', {
+      method: 'PATCH',
+      body: JSON.stringify({ hardReserveEnabled }),
+    });
+  },
+
+  adminUpdateSsoPolicy(payload: {
+    enabled?: boolean;
+    allowAutoProvision?: boolean;
+    allowAccountLinkingByEmail?: boolean;
+  }): Promise<SsoStatus> {
+    return request<SsoStatus>('/api/v1/admin/settings/sso-policy', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  getSettings(): Promise<UserSettings> {
+    return request<UserSettings>('/api/v1/settings');
+  },
+
+  updateSettings(payload: {
+    theme?: 'dark' | 'light';
+    uploadConcurrency?: number;
+    notificationsEnabled?: boolean;
+  }): Promise<UserSettings> {
+    return request<UserSettings>('/api/v1/settings', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  exportAllDataUrl(includeTrashed = false): string {
+    return apiUrl(`/api/v1/settings/export?includeTrashed=${includeTrashed}`);
+  },
+
+  async downloadExportZip(includeTrashed = false): Promise<{ complete: boolean; omittedCount: number }> {
+    const token = getAccessToken();
+    const res = await fetch(this.exportAllDataUrl(includeTrashed), {
+      method: 'GET',
+      credentials: 'include',
+      headers: token ? { Authorization: `Bearer ${token}` } : undefined,
+    });
+    if (!res.ok) {
+      let message = `Export failed (${res.status})`;
+      try {
+        const data = await res.json();
+        if (data?.message) message = data.message;
+      } catch {
+        // ignore non-JSON
+      }
+      throw new HttpError(res.status, message);
+    }
+    const completeHeader = res.headers.get('X-Nexora-Export-Complete');
+    const omittedHeader = res.headers.get('X-Nexora-Export-Omitted-Count');
+    const omittedCount = omittedHeader ? Number(omittedHeader) || 0 : 0;
+    const complete = completeHeader === null ? omittedCount === 0 : completeHeader === 'true';
+
+    const blob = await res.blob();
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement('a');
+    a.href = url;
+    a.download = `nexora-export-${new Date().toISOString().slice(0, 10)}.zip`;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    window.setTimeout(() => URL.revokeObjectURL(url), 10_000);
+    return { complete, omittedCount };
+  },
+
+  ssoStatus(): Promise<SsoStatus> {
+    return request<SsoStatus>('/api/v1/auth/sso/status', {}, false);
+  },
+
+  ssoStartUrl(): string {
+    return apiUrl('/api/v1/auth/sso/start');
+  },
+
   adminAuditLogs(limit = 100): Promise<AuditLog[]> {
     return request<AuditLog[]>(`/api/v1/admin/audit-logs?limit=${limit}`);
+  },
+
+  adminBackupSyncStatus(): Promise<ExternalBackupStatus> {
+    return request<ExternalBackupStatus>('/api/v1/admin/backup-sync/status');
+  },
+
+  adminBackupSyncDisks(): Promise<ExternalDisk[]> {
+    return request<ExternalDisk[]>('/api/v1/admin/backup-sync/disks');
+  },
+
+  adminUpdateBackupSyncConfig(payload: {
+    enabled?: boolean;
+    targetMount?: string;
+    schedule?: 'manual' | 'hourly' | 'daily';
+  }): Promise<ExternalBackupStatus['config']> {
+    return request<ExternalBackupStatus['config']>('/api/v1/admin/backup-sync/config', {
+      method: 'PATCH',
+      body: JSON.stringify(payload),
+    });
+  },
+
+  adminTriggerBackupSync(dryRun: boolean): Promise<ExternalBackupStatus> {
+    return request<ExternalBackupStatus>('/api/v1/admin/backup-sync/trigger', {
+      method: 'POST',
+      body: JSON.stringify({ dryRun }),
+    });
   },
 };
 

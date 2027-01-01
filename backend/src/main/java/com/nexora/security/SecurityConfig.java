@@ -75,7 +75,7 @@ public class SecurityConfig {
                 .authorizeHttpRequests(auth -> auth
                         .requestMatchers(HttpMethod.OPTIONS, "/**").permitAll()
                         .requestMatchers("/actuator/health/**", "/actuator/health", "/actuator/info").permitAll()
-                        .requestMatchers("/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout").permitAll()
+                        .requestMatchers("/api/v1/auth/register", "/api/v1/auth/login", "/api/v1/auth/refresh", "/api/v1/auth/logout", "/api/v1/auth/sso/**").permitAll()
                         .requestMatchers(HttpMethod.GET, "/api/v1/media/**").permitAll()
                         .requestMatchers("/api/v1/admin/**", "/actuator/metrics/**").hasRole("ADMIN")
                         .anyRequest().authenticated()
@@ -92,7 +92,15 @@ public class SecurityConfig {
         config.setAllowedOrigins(properties.getCorsAllowedOriginList());
         config.setAllowedMethods(List.of("GET", "POST", "PUT", "PATCH", "DELETE", "OPTIONS", "HEAD"));
         config.setAllowedHeaders(List.of("*"));
-        config.setExposedHeaders(List.of("Content-Range", "Accept-Ranges", "Content-Length", "Retry-After", "Content-Disposition"));
+        config.setExposedHeaders(List.of(
+                "Content-Range",
+                "Accept-Ranges",
+                "Content-Length",
+                "Retry-After",
+                "Content-Disposition",
+                "X-Nexora-Export-Complete",
+                "X-Nexora-Export-Omitted-Count"
+        ));
         config.setAllowCredentials(true);
         config.setMaxAge(3600L);
 

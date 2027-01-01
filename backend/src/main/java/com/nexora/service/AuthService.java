@@ -240,6 +240,10 @@ public class AuthService {
         return issueTokensAndCookies(updated, response, true);
     }
 
+    public AuthResult issueSessionForUser(UserRecord user, HttpServletResponse response) {
+        return issueTokensAndCookies(user, response, true);
+    }
+
     public UserProfileDto toProfile(UserRecord user) {
         return new UserProfileDto(
                 user.id(),

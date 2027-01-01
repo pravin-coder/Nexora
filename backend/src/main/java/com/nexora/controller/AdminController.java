@@ -12,7 +12,8 @@ import com.nexora.repository.UserRepository;
 import com.nexora.security.NexoraPrincipal;
 import com.nexora.service.AuthService;
 import com.nexora.service.ConcurrencyControlService;
-import com.nexora.service.StoragePathService;
+import com.nexora.service.DiskSafetyService;
+import com.nexora.service.SsoService;
 import com.nexora.service.ThumbnailService;
 import jakarta.servlet.http.HttpServletRequest;
 import jakarta.validation.Valid;
@@ -26,11 +27,7 @@ import org.springframework.security.crypto.password.PasswordEncoder;
 import org.springframework.transaction.annotation.Transactional;
 import org.springframework.web.bind.annotation.*;
 
-import java.io.IOException;
 import java.lang.management.ManagementFactory;
-import java.nio.file.FileStore;
-import java.nio.file.Files;
-import java.nio.file.Path;
 import java.util.List;
 import java.util.Map;
 
@@ -45,13 +42,16 @@ public class AdminController {
     private final AuditLogRepository auditLogRepository;
     private final AuthService authService;
     private final PasswordEncoder passwordEncoder;
-    private final StoragePathService storagePathService;
+    private final DiskSafetyService diskSafetyService;
+    private final SsoService ssoService;
     private final ConcurrencyControlService concurrencyControlService;
     private final ThumbnailService thumbnailService;
     private final NexoraProperties properties;
 
     public record UpdateUserRequest(Long quotaBytes, Boolean enabled) {}
     public record ResetPasswordRequest(@NotBlank @Size(min = 8, max = 128) String newPassword) {}
+    public record DiskPolicyRequest(Boolean hardReserveEnabled) {}
+    public record SsoPolicyRequest(Boolean enabled, Boolean allowAutoProvision, Boolean allowAccountLinkingByEmail) {}
 
     public AdminController(
             UserRepository userRepository,
@@ -61,7 +61,8 @@ public class AdminController {
             AuditLogRepository auditLogRepository,
             AuthService authService,
             PasswordEncoder passwordEncoder,
-            StoragePathService storagePathService,
+            DiskSafetyService diskSafetyService,
+            SsoService ssoService,
             ConcurrencyControlService concurrencyControlService,
             ThumbnailService thumbnailService,
             NexoraProperties properties
@@ -73,7 +74,8 @@ public class AdminController {
         this.auditLogRepository = auditLogRepository;
         this.authService = authService;
         this.passwordEncoder = passwordEncoder;
-        this.storagePathService = storagePathService;
+        this.diskSafetyService = diskSafetyService;
+        this.ssoService = ssoService;
         this.concurrencyControlService = concurrencyControlService;
         this.thumbnailService = thumbnailService;
         this.properties = properties;
@@ -82,22 +84,28 @@ public class AdminController {
     @GetMapping("/overview")
     public Map<String, Object> overview() {
         Runtime rt = Runtime.getRuntime();
-        long diskTotal = 0L;
-        long diskFree = 0L;
-        try {
-            Path root = storagePathService.getStorageRoot();
-            if (Files.exists(root)) {
-                FileStore store = Files.getFileStore(root);
-                diskTotal = store.getTotalSpace();
-                diskFree = store.getUsableSpace();
-            }
-        } catch (IOException ignored) {}
+        DiskSafetyService.DiskStatus disk = diskSafetyService.getDiskStatus();
+        FileItemRepository.StorageCategoryBreakdown categories = fileItemRepository.getGlobalStorageBreakdown();
+        SsoService.SsoStatusDto sso = ssoService.getStatus();
 
         return Map.of(
                 "users", Map.of(
                         "total", userRepository.countUsers(),
                         "totalUsedBytes", userRepository.totalUsedBytes(),
                         "totalFiles", fileItemRepository.countFiles()
+                ),
+                "categories", Map.of(
+                        "imagesBytes", categories.imagesBytes(),
+                        "videosBytes", categories.videosBytes(),
+                        "audioBytes", categories.audioBytes(),
+                        "otherBytes", categories.otherBytes()
+                ),
+                "sso", Map.of(
+                        "enabled", sso.enabled(),
+                        "configured", sso.configured(),
+                        "providerName", sso.providerName(),
+                        "allowAutoProvision", sso.allowAutoProvision(),
+                        "allowAccountLinkingByEmail", sso.allowAccountLinkingByEmail()
                 ),
                 "uploads", Map.of(
                         "active", concurrencyControlService.getActiveUploads(),
@@ -116,9 +124,12 @@ public class AdminController {
                         "rejected", thumbnailService.getRejectedCount()
                 ),
                 "disk", Map.of(
-                        "totalBytes", diskTotal,
-                        "freeBytes", diskFree,
-                        "usedBytes", Math.max(0L, diskTotal - diskFree)
+                        "totalBytes", disk.totalBytes(),
+                        "freeBytes", disk.freeBytes(),
+                        "usedBytes", disk.usedBytes(),
+                        "reserveBytes", disk.reserveBytes(),
+                        "hardReserveEnabled", disk.hardReserveEnabled(),
+                        "lowSpaceWarning", disk.lowSpaceWarning()
                 ),
                 "jvm", Map.of(
                         "usedMemoryBytes", rt.totalMemory() - rt.freeMemory(),
@@ -131,6 +142,44 @@ public class AdminController {
                         "engine", "SQLite (WAL)"
                 )
         );
+    }
+
+    @PatchMapping("/settings/disk-policy")
+    public DiskSafetyService.DiskStatus updateDiskPolicy(
+            @AuthenticationPrincipal NexoraPrincipal admin,
+            @RequestBody DiskPolicyRequest req,
+            HttpServletRequest request
+    ) {
+        if (req == null || req.hardReserveEnabled() == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "hardReserveEnabled is required");
+        }
+        diskSafetyService.setHardReserveEnabled(req.hardReserveEnabled());
+        auditLogRepository.log(
+                admin.userId(), admin.email(), "ADMIN_UPDATE_DISK_POLICY", "SYSTEM", "disk-policy",
+                "hardReserveEnabled=" + req.hardReserveEnabled(),
+                ClientIpResolver.resolve(request, properties.getTrustedProxyList())
+        );
+        return diskSafetyService.getDiskStatus();
+    }
+
+    @PatchMapping("/settings/sso-policy")
+    public SsoService.SsoStatusDto updateSsoPolicy(
+            @AuthenticationPrincipal NexoraPrincipal admin,
+            @RequestBody SsoPolicyRequest req,
+            HttpServletRequest request
+    ) {
+        SsoService.SsoStatusDto updated = ssoService.updatePolicy(
+                req == null ? null : req.enabled(),
+                req == null ? null : req.allowAutoProvision(),
+                req == null ? null : req.allowAccountLinkingByEmail()
+        );
+        auditLogRepository.log(
+                admin.userId(), admin.email(), "ADMIN_UPDATE_SSO_POLICY", "SYSTEM", "sso-policy",
+                "enabled=" + updated.enabled() + ", autoProvision=" + updated.allowAutoProvision()
+                        + ", emailLinking=" + updated.allowAccountLinkingByEmail(),
+                ClientIpResolver.resolve(request, properties.getTrustedProxyList())
+        );
+        return updated;
     }
 
     @GetMapping("/users")

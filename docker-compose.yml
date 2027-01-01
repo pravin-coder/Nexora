@@ -16,6 +16,7 @@ services:
       STORAGE_ROOT: /data/storage
       APP_DB_PATH: /data/db/nexora.db
       APP_TEMP_DIR: /data/tmp
+      BACKUP_SYNC_DIR: /data/backup-sync
       SPRING_PROFILES_ACTIVE: prod
       JAVA_TOOL_OPTIONS: >-
         -XX:+UseContainerSupport
@@ -28,6 +29,7 @@ services:
       - nexora_storage:/data/storage
       - nexora_db:/data/db
       - nexora_tmp:/data/tmp
+      - nexora_backup_sync:/data/backup-sync
     healthcheck:
       test: ["CMD-SHELL", "curl -fsS http://127.0.0.1:8080/actuator/health/readiness || exit 1"]
       interval: 15s
@@ -81,4 +83,6 @@ volumes:
   nexora_db:
     driver: local
   nexora_tmp:
+    driver: local
+  nexora_backup_sync:
     driver: local

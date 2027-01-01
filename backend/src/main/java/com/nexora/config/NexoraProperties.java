@@ -9,12 +9,15 @@ import java.util.List;
 public class NexoraProperties {
     private String storageRoot = "./data/storage";
     private String tempDir = "./data/tmp";
+    private String backupSyncDir = "./data/backup-sync";
     private String publicBaseUrl = "https://homeserver.tail9f57bb.ts.net";
     private String corsAllowedOrigins = "https://homeserver.tail9f57bb.ts.net,http://localhost:5173";
     private long defaultUserQuotaBytes = 21474836480L;
     private long maxFileSizeBytes = 524288000L;
     private long uploadChunkSizeBytes = 5242880L;
-    private int maxConcurrentUploads = 4;
+    private long diskReserveBytes = 5368709120L; // 5 GiB default headroom reserve
+    private boolean hardDiskReserve = true;
+    private int maxConcurrentUploads = 2;
     private int uploadQueueCapacity = 16;
     private long uploadAcquireTimeoutMs = 3000L;
     private int maxThumbnailWorkers = 2;
@@ -26,6 +29,7 @@ public class NexoraProperties {
     private String trustedProxies = "127.0.0.1,::1,0:0:0:0:0:0:0:1,172.16.0.0/12";
     private Jwt jwt = new Jwt();
     private BootstrapAdmin bootstrapAdmin = new BootstrapAdmin();
+    private Sso sso = new Sso();
 
     public static class Jwt {
         private String secret = "dev-only-insecure-secret-change-me-at-least-64-bytes-long-for-hs256-signing!!";
@@ -56,6 +60,46 @@ public class NexoraProperties {
         public void setPassword(String password) { this.password = password; }
     }
 
+    public static class Sso {
+        private boolean enabled = false;
+        private String providerName = "Single Sign-On";
+        private String issuerUrl = "";
+        private String authorizationEndpoint = "";
+        private String tokenEndpoint = "";
+        private String userinfoEndpoint = "";
+        private String clientId = "";
+        private String clientSecret = "";
+        private String redirectUri = "";
+        private String scopes = "openid profile email";
+        private boolean allowAutoProvision = true;
+        private boolean allowAccountLinkingByEmail = false;
+
+        public boolean isEnabled() { return enabled; }
+        public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getProviderName() { return providerName; }
+        public void setProviderName(String providerName) { this.providerName = providerName; }
+        public String getIssuerUrl() { return issuerUrl; }
+        public void setIssuerUrl(String issuerUrl) { this.issuerUrl = issuerUrl; }
+        public String getAuthorizationEndpoint() { return authorizationEndpoint; }
+        public void setAuthorizationEndpoint(String authorizationEndpoint) { this.authorizationEndpoint = authorizationEndpoint; }
+        public String getTokenEndpoint() { return tokenEndpoint; }
+        public void setTokenEndpoint(String tokenEndpoint) { this.tokenEndpoint = tokenEndpoint; }
+        public String getUserinfoEndpoint() { return userinfoEndpoint; }
+        public void setUserinfoEndpoint(String userinfoEndpoint) { this.userinfoEndpoint = userinfoEndpoint; }
+        public String getClientId() { return clientId; }
+        public void setClientId(String clientId) { this.clientId = clientId; }
+        public String getClientSecret() { return clientSecret; }
+        public void setClientSecret(String clientSecret) { this.clientSecret = clientSecret; }
+        public String getRedirectUri() { return redirectUri; }
+        public void setRedirectUri(String redirectUri) { this.redirectUri = redirectUri; }
+        public String getScopes() { return scopes; }
+        public void setScopes(String scopes) { this.scopes = scopes; }
+        public boolean isAllowAutoProvision() { return allowAutoProvision; }
+        public void setAllowAutoProvision(boolean allowAutoProvision) { this.allowAutoProvision = allowAutoProvision; }
+        public boolean isAllowAccountLinkingByEmail() { return allowAccountLinkingByEmail; }
+        public void setAllowAccountLinkingByEmail(boolean allowAccountLinkingByEmail) { this.allowAccountLinkingByEmail = allowAccountLinkingByEmail; }
+    }
+
     public List<String> getCorsAllowedOriginList() {
         return Arrays.stream(corsAllowedOrigins.split(","))
                 .map(String::trim)
@@ -67,6 +111,8 @@ public class NexoraProperties {
     public void setStorageRoot(String storageRoot) { this.storageRoot = storageRoot; }
     public String getTempDir() { return tempDir; }
     public void setTempDir(String tempDir) { this.tempDir = tempDir; }
+    public String getBackupSyncDir() { return backupSyncDir; }
+    public void setBackupSyncDir(String backupSyncDir) { this.backupSyncDir = backupSyncDir; }
     public String getPublicBaseUrl() { return publicBaseUrl; }
     public void setPublicBaseUrl(String publicBaseUrl) { this.publicBaseUrl = publicBaseUrl; }
     public String getCorsAllowedOrigins() { return corsAllowedOrigins; }
@@ -77,6 +123,10 @@ public class NexoraProperties {
     public void setMaxFileSizeBytes(long maxFileSizeBytes) { this.maxFileSizeBytes = maxFileSizeBytes; }
     public long getUploadChunkSizeBytes() { return uploadChunkSizeBytes; }
     public void setUploadChunkSizeBytes(long uploadChunkSizeBytes) { this.uploadChunkSizeBytes = uploadChunkSizeBytes; }
+    public long getDiskReserveBytes() { return diskReserveBytes; }
+    public void setDiskReserveBytes(long diskReserveBytes) { this.diskReserveBytes = diskReserveBytes; }
+    public boolean isHardDiskReserve() { return hardDiskReserve; }
+    public void setHardDiskReserve(boolean hardDiskReserve) { this.hardDiskReserve = hardDiskReserve; }
     public int getMaxConcurrentUploads() { return maxConcurrentUploads; }
     public void setMaxConcurrentUploads(int maxConcurrentUploads) { this.maxConcurrentUploads = maxConcurrentUploads; }
     public int getUploadQueueCapacity() { return uploadQueueCapacity; }
@@ -107,4 +157,6 @@ public class NexoraProperties {
     public void setJwt(Jwt jwt) { this.jwt = jwt; }
     public BootstrapAdmin getBootstrapAdmin() { return bootstrapAdmin; }
     public void setBootstrapAdmin(BootstrapAdmin bootstrapAdmin) { this.bootstrapAdmin = bootstrapAdmin; }
+    public Sso getSso() { return sso; }
+    public void setSso(Sso sso) { this.sso = sso; }
 }

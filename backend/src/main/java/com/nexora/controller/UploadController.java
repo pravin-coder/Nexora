@@ -93,4 +93,13 @@ public class UploadController {
         );
         return ResponseEntity.status(HttpStatus.CREATED).body(FileController.FileItemDto.from(item));
     }
+
+    @DeleteMapping("/{sessionId}")
+    public ResponseEntity<Void> cancel(
+            @AuthenticationPrincipal NexoraPrincipal principal,
+            @PathVariable String sessionId
+    ) {
+        fileService.cancelUploadSession(principal.userId(), sessionId);
+        return ResponseEntity.noContent().build();
+    }
 }

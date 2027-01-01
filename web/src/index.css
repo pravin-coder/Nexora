@@ -1,14 +1,28 @@
 @import "tailwindcss";
 
-:root {
+:root,
+:root[data-theme="dark"] {
   color-scheme: dark;
   --nx-bg: #080b11;
   --nx-surface: #0e131d;
   --nx-surface-raised: #141a27;
   --nx-border: rgba(148, 163, 184, 0.14);
   --nx-border-strong: rgba(148, 163, 184, 0.24);
+  --nx-text: #f1f5f9;
   --nx-accent: #3b82f6;
   --nx-accent-glow: rgba(56, 189, 248, 0.16);
+}
+
+:root[data-theme="light"] {
+  color-scheme: light;
+  --nx-bg: #f4f6fa;
+  --nx-surface: #ffffff;
+  --nx-surface-raised: #f8fafc;
+  --nx-border: rgba(15, 23, 42, 0.1);
+  --nx-border-strong: rgba(15, 23, 42, 0.18);
+  --nx-text: #0f172a;
+  --nx-accent: #2563eb;
+  --nx-accent-glow: rgba(37, 99, 235, 0.12);
 }
 
 html,
@@ -17,7 +31,8 @@ body,
   height: 100%;
   margin: 0;
   background-color: var(--nx-bg);
-  color: #f1f5f9;
+  color: var(--nx-text);
+  transition: background-color 180ms ease, color 180ms ease;
 }
 
 body {
@@ -36,6 +51,101 @@ body {
   background-image:
     radial-gradient(at 0% 0%, rgba(56, 189, 248, 0.06) 0px, transparent 48%),
     radial-gradient(at 100% 0%, rgba(99, 102, 241, 0.06) 0px, transparent 44%);
+}
+
+/* Clean, high-contrast Light Mode adaptation for surfaces & text */
+:root[data-theme="light"] .nx-canvas {
+  background-color: #f4f6fa;
+  background-image:
+    radial-gradient(at 0% 0%, rgba(59, 130, 246, 0.07) 0px, transparent 48%),
+    radial-gradient(at 100% 0%, rgba(99, 102, 241, 0.05) 0px, transparent 44%);
+}
+
+:root[data-theme="light"] .text-white {
+  color: #0f172a;
+}
+
+:root[data-theme="light"] .text-slate-100,
+:root[data-theme="light"] .text-slate-200 {
+  color: #1e293b;
+}
+
+:root[data-theme="light"] .text-slate-300 {
+  color: #334155;
+}
+
+:root[data-theme="light"] .text-slate-400 {
+  color: #475569;
+}
+
+:root[data-theme="light"] .text-slate-500 {
+  color: #64748b;
+}
+
+:root[data-theme="light"] .bg-\[\#0b0f18\],
+:root[data-theme="light"] .bg-\[\#0b0f18\]\/80,
+:root[data-theme="light"] .bg-\[\#0b0f18\]\/90,
+:root[data-theme="light"] .bg-\[\#0b0f18\]\/95,
+:root[data-theme="light"] .bg-\[\#0c111b\],
+:root[data-theme="light"] .bg-\[\#0d121c\]\/80,
+:root[data-theme="light"] .bg-\[\#0d121c\]\/90,
+:root[data-theme="light"] .bg-\[\#0e131e\]\/80,
+:root[data-theme="light"] .bg-\[\#0e131e\]\/95,
+:root[data-theme="light"] .bg-\[\#0f141f\] {
+  background-color: #ffffff;
+}
+
+:root[data-theme="light"] .bg-slate-950,
+:root[data-theme="light"] .bg-slate-950\/30,
+:root[data-theme="light"] .bg-slate-950\/70,
+:root[data-theme="light"] .bg-slate-950\/80,
+:root[data-theme="light"] .bg-slate-950\/90 {
+  background-color: #f1f5f9;
+}
+
+:root[data-theme="light"] .bg-slate-900,
+:root[data-theme="light"] .bg-slate-900\/25,
+:root[data-theme="light"] .bg-slate-900\/50,
+:root[data-theme="light"] .bg-slate-900\/60,
+:root[data-theme="light"] .bg-slate-900\/70,
+:root[data-theme="light"] .bg-slate-900\/80,
+:root[data-theme="light"] .bg-slate-900\/90 {
+  background-color: #f8fafc;
+}
+
+:root[data-theme="light"] .bg-slate-800,
+:root[data-theme="light"] .bg-slate-800\/80 {
+  background-color: #e2e8f0;
+}
+
+:root[data-theme="light"] .border-slate-800,
+:root[data-theme="light"] .border-slate-800\/50,
+:root[data-theme="light"] .border-slate-800\/60,
+:root[data-theme="light"] .border-slate-800\/70,
+:root[data-theme="light"] .border-slate-800\/80,
+:root[data-theme="light"] .border-slate-700,
+:root[data-theme="light"] .border-slate-700\/60,
+:root[data-theme="light"] .border-slate-700\/70,
+:root[data-theme="light"] .border-slate-700\/80 {
+  border-color: rgba(15, 23, 42, 0.12);
+}
+
+:root[data-theme="light"] .divide-slate-800\/50 > :not(:first-child),
+:root[data-theme="light"] .divide-slate-800\/60 > :not(:first-child) {
+  border-color: rgba(15, 23, 42, 0.08);
+}
+
+:root[data-theme="light"] .hover\:bg-slate-800:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/35:hover,
+:root[data-theme="light"] .hover\:bg-slate-800\/60:hover,
+:root[data-theme="light"] .hover\:bg-\[\#131a29\]:hover {
+  background-color: #eef2f7;
+}
+
+/* Keep explicit button text crisp on saturated accent buttons */
+:root[data-theme="light"] button.bg-sky-500,
+:root[data-theme="light"] button.from-sky-500 {
+  color: #ffffff;
 }
 
 /* Safe-area padding helpers for notched mobile APK screens */
@@ -58,10 +168,10 @@ body {
 }
 
 ::-webkit-scrollbar-thumb {
-  background: rgba(148, 163, 184, 0.18);
+  background: rgba(148, 163, 184, 0.24);
   border-radius: 9999px;
 }
 
 ::-webkit-scrollbar-thumb:hover {
-  background: rgba(148, 163, 184, 0.34);
+  background: rgba(148, 163, 184, 0.42);
 }
