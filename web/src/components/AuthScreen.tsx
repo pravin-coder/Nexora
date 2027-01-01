@@ -66,7 +66,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
     <div className="min-h-screen nx-canvas flex items-center justify-center p-4 lg:p-8">
       <div className="w-full max-w-5xl grid grid-cols-1 lg:grid-cols-12 rounded-3xl border border-slate-800/80 bg-[#0d121c]/90 shadow-2xl overflow-hidden backdrop-blur-xl">
         {/* Left Enterprise Showcase Panel */}
-        <div className="hidden lg:flex lg:col-span-6 flex-col justify-between p-10 bg-gradient-to-br from-slate-900 via-[#0f172a] to-[#0a1628] border-r border-slate-800/80 relative overflow-hidden">
+        <div className="nx-auth-showcase hidden lg:flex lg:col-span-6 flex-col justify-between p-10 bg-gradient-to-br from-slate-900 via-[#0f172a] to-[#0a1628] border-r border-slate-800/80 relative overflow-hidden">
           <div className="pointer-events-none absolute -top-24 -left-24 h-72 w-72 rounded-full bg-sky-500/15 blur-3xl" />
           <div className="pointer-events-none absolute -bottom-24 -right-24 h-72 w-72 rounded-full bg-indigo-500/15 blur-3xl" />
 

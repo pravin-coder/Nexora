@@ -36,6 +36,7 @@ import java.util.stream.Collectors;
 @Service
 public class FileService {
     private static final Logger log = LoggerFactory.getLogger(FileService.class);
+    private static final int MAX_FILE_PAGE_SIZE = 100;
 
     private final NexoraProperties properties;
     private final FileItemRepository fileItemRepository;
@@ -71,14 +72,120 @@ public class FileService {
     }
 
     public List<FileItemRecord> list(String ownerId, String parentId, boolean trashed, String search) {
+        List<FileItemRecord> items;
         if (search != null && !search.isBlank()) {
-            return fileItemRepository.searchByName(ownerId, search, trashed);
-        }
-        if (parentId != null && !parentId.isBlank()) {
+            items = fileItemRepository.searchByName(ownerId, search, trashed);
+        } else if (parentId != null && !parentId.isBlank()) {
             ensureFolderOwned(ownerId, parentId);
-            return fileItemRepository.listByParent(ownerId, parentId, trashed);
+            items = fileItemRepository.listByParent(ownerId, parentId, trashed);
+        } else {
+            items = fileItemRepository.listByParent(ownerId, null, trashed);
         }
-        return fileItemRepository.listByParent(ownerId, null, trashed);
+        return addFolderStats(ownerId, items);
+    }
+
+    public record FilePage(List<FileItemRecord> items, long totalCount, int offset, int limit) {}
+
+    public FilePage listPage(
+            String ownerId,
+            String parentId,
+            boolean trashed,
+            String search,
+            boolean foldersOnly,
+            String sortField,
+            boolean descending,
+            int limit,
+            int offset
+    ) {
+        if (limit < 1 || limit > MAX_FILE_PAGE_SIZE || offset < 0) {
+            throw new ApiException(
+                    HttpStatus.BAD_REQUEST,
+                    "Page limit must be between 1 and " + MAX_FILE_PAGE_SIZE + " and offset must be non-negative"
+            );
+        }
+        String sortCandidate = sortField == null ? "name" : sortField.trim().toLowerCase(Locale.ROOT);
+        String normalizedSort = switch (sortCandidate) {
+            case "name", "size", "updated" -> sortCandidate;
+            default -> throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid sort field");
+        };
+        String normalizedSearch = search == null || search.isBlank() ? null : search.trim();
+        String normalizedParent = parentId == null || parentId.isBlank() ? null : parentId;
+        if (!trashed && normalizedSearch == null && normalizedParent != null) {
+            ensureFolderOwned(ownerId, normalizedParent);
+        }
+
+        List<FileItemRecord> items = fileItemRepository.listPage(
+                ownerId,
+                normalizedParent,
+                trashed,
+                normalizedSearch,
+                foldersOnly,
+                normalizedSort,
+                descending,
+                limit,
+                offset
+        );
+        if (!foldersOnly) {
+            items = addFolderStats(ownerId, items);
+        }
+        long totalCount = fileItemRepository.countPage(
+                ownerId, normalizedParent, trashed, normalizedSearch, foldersOnly
+        );
+        return new FilePage(items, totalCount, offset, limit);
+    }
+
+    public List<FileItemRecord> findChildrenByNames(String ownerId, String parentId, List<String> names) {
+        if (names == null || names.isEmpty() || names.size() > 500
+                || names.stream().anyMatch(name -> name == null || name.isBlank())) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Provide between 1 and 500 non-empty file names");
+        }
+        String normalizedParent = parentId == null || parentId.isBlank() ? null : parentId;
+        if (normalizedParent != null) {
+            ensureFolderOwned(ownerId, normalizedParent);
+        }
+        return fileItemRepository.findChildrenByNames(ownerId, normalizedParent, names);
+    }
+
+    private List<FileItemRecord> addFolderStats(String ownerId, List<FileItemRecord> items) {
+        List<String> folderIds = items.stream()
+                .filter(FileItemRecord::folder)
+                .map(FileItemRecord::id)
+                .toList();
+        Map<String, FileItemRepository.FolderStats> stats =
+                fileItemRepository.getFolderStats(ownerId, folderIds);
+        return items.stream().map(item -> {
+            if (!item.folder()) {
+                return item;
+            }
+            FileItemRepository.FolderStats folderStats = stats.get(item.id());
+            if (folderStats == null) {
+                return item;
+            }
+            Instant updatedAt = folderStats.updatedAt() != null
+                    && folderStats.updatedAt().isAfter(item.updatedAt())
+                    ? folderStats.updatedAt()
+                    : item.updatedAt();
+            return new FileItemRecord(
+                    item.id(), item.ownerId(), item.parentId(), item.name(), true, item.mimeType(),
+                    folderStats.sizeBytes(), item.storageRelPath(), item.thumbnailRelPath(),
+                    item.thumbnailStatus(), item.sha256(), item.takenAt(), item.trashed(),
+                    item.trashedAt(), item.trashedByParentId(), item.createdAt(), updatedAt
+            );
+        }).toList();
+    }
+
+    private void touchFolderAncestors(String ownerId, String parentId, Instant timestamp) {
+        Set<String> visited = new HashSet<>();
+        String currentId = parentId;
+        while (currentId != null && !currentId.isBlank() && visited.add(currentId)) {
+            Optional<FileItemRecord> parentOpt = fileItemRepository.findByIdAndOwner(currentId, ownerId);
+            if (parentOpt.isEmpty() || !parentOpt.get().folder()) {
+                return;
+            }
+            FileItemRecord parent = parentOpt.get();
+            fileItemRepository.updateFolderModifiedAt(parent.id(), ownerId, timestamp);
+            currentId = parent.parentId();
+        }
     }
 
     public FileItemRecord createFolder(String ownerId, String rawName, String parentId, String ip, String email) {
@@ -109,6 +216,7 @@ public class FileService {
                 now
         );
         fileItemRepository.insert(folder);
+        touchFolderAncestors(ownerId, parentId, now);
         auditLogRepository.log(ownerId, email, "FOLDER_CREATE", "FOLDER", folder.id(), name, ip);
         return folder;
     }
@@ -206,6 +314,7 @@ public class FileService {
                         ensureFolderOwned(ownerId, parentId);
                     }
                     fileItemRepository.insert(record);
+                    touchFolderAncestors(ownerId, parentId, now);
                 }
                 persisted = true;
                 if (wantsThumb) {
@@ -245,7 +354,11 @@ public class FileService {
         if (totalSize <= 0 || totalSize > properties.getMaxFileSizeBytes()) {
             throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "File size out of allowed bounds");
         }
-        if (totalChunks < 1 || totalChunks > 2000) {
+        long chunkSize = properties.getUploadChunkSizeBytes();
+        long maximumChunks = chunkSize <= 0L
+                ? 0L
+                : (properties.getMaxFileSizeBytes() - 1L) / chunkSize + 1L;
+        if (totalChunks < 1 || totalChunks > maximumChunks || totalChunks > totalSize) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid chunk count");
         }
         UserRecord user = userRepository.findById(ownerId)
@@ -442,14 +555,27 @@ public class FileService {
             storagePathService.provisionUserRoot(storageUuid);
             Files.createDirectories(storagePathService.getTempDir());
 
-            // Verify every chunk file exists on disk before assembling.
+            // Verify every chunk file exists and the staged size matches the declared total.
+            long chunkBytes = 0L;
             for (int i = 0; i < session.totalChunks(); i++) {
                 Path part = chunkDir.resolve("chunk_" + i + ".part");
                 if (!Files.isRegularFile(part)) {
                     throw new ApiException(HttpStatus.BAD_REQUEST, "Missing chunk file at index " + i);
                 }
+                long partSize = Files.size(part);
+                if (partSize <= 0L || partSize > properties.getMaxFileSizeBytes() - chunkBytes) {
+                    throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Uploaded chunks exceed maximum allowed size");
+                }
+                chunkBytes += partSize;
+            }
+            if (chunkBytes != session.totalSize()) {
+                throw new ApiException(
+                        HttpStatus.BAD_REQUEST,
+                        "Uploaded chunk sizes do not match the declared total size"
+                );
             }
 
+            diskSafetyService.checkUploadHeadroom(chunkBytes);
             stagingFile = Files.createTempFile(storagePathService.getTempDir(), "nx-asm-", ".tmp");
             MessageDigest digest = createSha256();
             long totalBytes = 0L;
@@ -487,7 +613,7 @@ public class FileService {
             }
 
             // Check disk headroom and atomically reserve quota before finalizing the assembled file.
-            diskSafetyService.checkUploadHeadroom(totalBytes);
+            diskSafetyService.checkStorageHeadroom(totalBytes);
             if (!userRepository.tryReserveQuota(ownerId, totalBytes)) {
                 throw new ApiException(HttpStatus.PAYLOAD_TOO_LARGE, "Storage quota exceeded");
             }
@@ -531,6 +657,7 @@ public class FileService {
                     ensureFolderOwned(ownerId, session.parentId());
                 }
                 fileItemRepository.insert(record);
+                touchFolderAncestors(ownerId, session.parentId(), now);
             }
             uploadSessionRepository.updateStatusIfCurrent(sessionId, "COMPLETING", "COMPLETED");
             completed = true;
@@ -630,6 +757,9 @@ public class FileService {
         }
 
         fileItemRepository.updateNameAndParent(fileId, ownerId, name, parentId);
+        Instant modifiedAt = Instant.now();
+        touchFolderAncestors(ownerId, existing.parentId(), modifiedAt);
+        touchFolderAncestors(ownerId, parentId, modifiedAt);
         auditLogRepository.log(ownerId, email, "FILE_UPDATE", existing.folder() ? "FOLDER" : "FILE",
                 fileId, "name=" + name, ip);
         return getOwnedItem(ownerId, fileId);
@@ -646,12 +776,14 @@ public class FileService {
                     if (item.folder()) {
                         trashDescendantsRecursively(ownerId, item.id(), item.id(), now);
                     }
+                    touchFolderAncestors(ownerId, item.parentId(), now);
                 }
                 auditLogRepository.log(ownerId, email, "FILE_TRASH", item.folder() ? "FOLDER" : "FILE",
                         fileId, item.name(), ip);
                 return;
             }
             deleteTreeAtomically(ownerId, storageUuid, item);
+            touchFolderAncestors(ownerId, item.parentId(), Instant.now());
             // Reconcile used_bytes from authoritative DB state after permanent delete.
             userRepository.setUsedBytes(ownerId, fileItemRepository.sumFileBytesByOwner(ownerId));
             auditLogRepository.log(ownerId, email, "FILE_DELETE_PERMANENT", item.folder() ? "FOLDER" : "FILE",
@@ -781,6 +913,7 @@ public class FileService {
                 }
             }
 
+            touchFolderAncestors(ownerId, destParentId, now);
             auditLogRepository.log(ownerId, email, source.folder() ? "FOLDER_COPY" : "FILE_COPY",
                     source.folder() ? "FOLDER" : "FILE", rootCopy.id(),
                     "from=" + source.id() + ", name=" + rootCopy.name() + ", items=" + plan.size(), ip);
@@ -1058,6 +1191,7 @@ public class FileService {
         if (item.folder()) {
             fileItemRepository.restoreChildrenTrashedByParent(fileId, ownerId, now);
         }
+        touchFolderAncestors(ownerId, item.parentId(), now);
         auditLogRepository.log(ownerId, email, "FILE_RESTORE", item.folder() ? "FOLDER" : "FILE",
                 fileId, item.name(), ip);
         return getOwnedItem(ownerId, fileId);

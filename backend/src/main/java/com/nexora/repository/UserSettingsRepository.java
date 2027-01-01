@@ -40,7 +40,7 @@ public class UserSettingsRepository {
 
     public UserSettingsRow getOrDefault(String userId) {
         return findByUserId(userId)
-                .orElseGet(() -> new UserSettingsRow(userId, "dark", 1, true, Instant.now()));
+                .orElseGet(() -> new UserSettingsRow(userId, "light", 1, true, Instant.now()));
     }
 
     public void upsert(String userId, String theme, int uploadConcurrency, boolean notificationsEnabled) {

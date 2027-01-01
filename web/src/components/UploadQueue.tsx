@@ -30,10 +30,19 @@ import { useToast } from './Toast';
 
 export type UploadStatus = 'queued' | 'uploading' | 'paused' | 'completed' | 'failed' | 'cancelled';
 
+export interface UploadRequest {
+  file: File;
+  parentId: string | null;
+  relativePath?: string;
+  replaceIds?: string[];
+}
+
 export interface UploadTask {
   id: string;
   file: File;
   parentId: string | null;
+  relativePath?: string;
+  replaceIds: string[];
   status: UploadStatus;
   progress: number;
   statusLabel: string;
@@ -45,7 +54,7 @@ export interface UploadTask {
 
 interface UploadQueueContextValue {
   tasks: UploadTask[];
-  enqueueFiles: (files: File[], parentId: string | null) => void;
+  enqueueUploads: (uploads: UploadRequest[]) => void;
   pauseTask: (id: string) => void;
   resumeTask: (id: string) => void;
   retryTask: (id: string) => void;
@@ -246,7 +255,27 @@ export function UploadQueueProvider({
           },
           controller.signal
         )
-        .then(() => {
+        .then(async (uploaded) => {
+          try {
+            for (const replaceId of nextTask.replaceIds) {
+              await api.deleteItem(replaceId);
+            }
+          } catch (err) {
+            try {
+              await api.deleteItem(uploaded.id, true);
+            } catch (cleanupErr) {
+              notify(
+                'error',
+                `Could not roll back replacement: ${nextTask.file.name}`,
+                cleanupErr instanceof Error ? cleanupErr.message : undefined
+              );
+            }
+            throw new Error(
+              `Could not move the previous version to Trash: ${
+                err instanceof Error ? err.message : 'Unknown error'
+              }`
+            );
+          }
           updateTasks((prev) =>
             prev.map((t) =>
               t.id === nextTask.id
@@ -307,16 +336,18 @@ export function UploadQueueProvider({
           window.setTimeout(() => pumpQueue(), 0);
         });
     }
-  }, [maybeEmitBatchSummary, updateTasks]);
+  }, [maybeEmitBatchSummary, notify, updateTasks]);
 
-  const enqueueFiles = useCallback(
-    (files: File[], parentId: string | null) => {
-      if (files.length === 0) return;
+  const enqueueUploads = useCallback(
+    (uploads: UploadRequest[]) => {
+      if (uploads.length === 0) return;
       batchSummarySentRef.current = false;
-      const newTasks: UploadTask[] = files.map((file) => ({
+      const newTasks: UploadTask[] = uploads.map((upload) => ({
         id: `up_${nextUploadId++}_${Date.now()}`,
-        file,
-        parentId,
+        file: upload.file,
+        parentId: upload.parentId,
+        relativePath: upload.relativePath,
+        replaceIds: upload.replaceIds ?? [],
         status: 'queued',
         progress: 0,
         statusLabel: 'Queued',
@@ -470,7 +501,7 @@ export function UploadQueueProvider({
     <UploadQueueContext.Provider
       value={{
         tasks,
-        enqueueFiles,
+        enqueueUploads,
         pauseTask,
         resumeTask,
         retryTask,
@@ -596,7 +627,9 @@ export function UploadQueueProvider({
 
                       <div className="min-w-0 flex-1">
                         <div className="flex items-center justify-between gap-2">
-                          <p className="text-xs font-medium text-slate-100 truncate">{t.file.name}</p>
+                          <p className="text-xs font-medium text-slate-100 truncate" title={t.relativePath}>
+                            {t.relativePath ?? t.file.name}
+                          </p>
                           <span className="text-[10px] text-slate-400 shrink-0 tabular-nums">
                             {t.status === 'uploading' ? `${t.progress}%` : t.statusLabel}
                           </span>

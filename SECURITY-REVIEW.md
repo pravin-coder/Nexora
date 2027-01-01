@@ -1,22 +1,36 @@
-# Nexora Full-Codebase Bug and Security Scan
+# Nexora Security Review
 
 Review date: 2027-01-01
 
 ## Scope and verification
 
-Read-only static review covered web/frontend, Capacitor/Android configuration, Tauri desktop and Linux/Windows release workflows, backend/API, Docker, external-backup scripts and service documentation, OpenAPI, and relevant tests. No iOS or macOS native project/release target was present. Tests were reviewed but not run; Maven was unavailable. Shell syntax checks passed.
+Read-only review of the current backend, web/mobile-facing application, authentication/SSO, uploads, file operations, deployment configuration, and external-backup protections. Findings are conditional where noted. The frontend typecheck and production build passed in the current workspace; backend integration tests were not run because Java and Maven were unavailable.
 
 ## Findings
 
 | # | Severity | File | Lines | Vulnerability | Confidence |
 |---|----------|------|-------|---------------|------------|
-| 1 | 🟠 HIGH | `backend/src/main/java/com/nexora/service/FileService.java` | 148, 203 | `uploadMultipart` references `session.parentId()` where no `session` is defined in the method. This unresolved reference prevents backend compilation. | 10/10 |
-| 2 | 🟠 HIGH | `scripts/sync-external-backup.sh`; `docs/INSTALLERS_AND_BACKUP_SYNC.md` | `sync-external-backup.sh`: 212, 222, 233; `INSTALLERS_AND_BACKUP_SYNC.md`: 48-70 | The bridge does not reject or canonicalize a symlink backup destination before running `rsync --delete`. If a mounted drive contains a crafted destination symlink and the documented root-run service is used, backup writes/deletions may be redirected outside the mount. This is conditional on the mount contents and service setup. | 8/10 |
-| 3 | 🟡 MEDIUM | `scripts/sync-external-backup.sh`; `backend/src/main/java/com/nexora/service/ExternalBackupService.java` | `sync-external-backup.sh`: 283-304; `ExternalBackupService.java`: 28, 129-131 | The bridge reads `enabled` and `targetMount` but ignores the configured schedule. When enabled, the documented periodic timer syncs even when the schedule is `manual`, causing repeated mirror updates/deletions. | 10/10 |
-| 4 | 🟡 MEDIUM | `backend/src/main/java/com/nexora/service/FileService.java` | 526-529 | Chunk completion validates that the parent is active and then inserts the file separately. If the same user's trash operation runs between those steps, completion can create a non-trashed file beneath a newly trashed folder. | 9/10 |
+| 1 | 🟠 HIGH | [application.yml](backend/src/main/resources/application.yml#L69) | 69 | If `JWT_SECRET` is not overridden, the public development fallback allows an attacker to mint valid HS256 tokens and impersonate users. Remove the fallback, require a strong deployment secret at startup, and rotate the secret to invalidate existing sessions. | 9/10 |
+| 2 | 🟡 MEDIUM | [SsoService.java](backend/src/main/java/com/nexora/service/SsoService.java#L246) | 246–307 | SSO checks `email_verified` when linking an existing account but does not require a verified email before auto-provisioning a new user. Require a verified email before either action, or disable auto-provisioning for unverified identities. | 9/10 |
 
-## Previously tracked topics
+## Functional configuration mismatch
 
-The current source also showed fixes for verified-email SSO linking, full-content upload identity, recursive-copy cleanup, LIKE wildcard escaping, export omission reporting, trashed-media access, and trash-search filtering. The chunk-completion parent-folder race is listed above. Permanent deletion now has a quarantine/rollback path, but the reviewed rollback test does not exercise a failed database commit, so that failure path remains unverified.
+The requested 10 GB per-file upload limit was not present in the reviewed configuration: the backend default was 500 MiB (524,288,000 bytes), enforced in both multipart and chunked upload paths.
 
-No other distinct actionable issues were confirmed in this static pass. Runtime behavior and platform builds remain unverified.
+References: [application.yml](backend/src/main/resources/application.yml#L33), [FileService.java](backend/src/main/java/com/nexora/service/FileService.java#L172).
+
+## Remediation status
+
+- JWT fallback removed from application and Java defaults; Docker Compose now requires `JWT_SECRET`, and startup validation rejects missing, weak, or placeholder values outside the explicit `test` profile.
+- SSO now rejects unverified email claims before both account linking and auto-provisioning. Focused tests cover both paths.
+- Upload defaults now support 10 GiB (10,737,418,240 bytes) with a 10 GiB + 10 MiB multipart envelope. Chunk-count validation, temporary/staging disk checks, and Nginx limits/timeouts were aligned.
+- Drive and folder-tree views now use server-side paging; upload duplicate checks use bounded exact-name lookups instead of downloading every sibling item.
+- Frontend typecheck and production build pass. Backend tests could not be run because Java and Maven are unavailable in this environment.
+
+## Protection status
+
+- SSO `email_verified` is required for both existing-account linking and new-account provisioning.
+- Backup symlink and path protections remain present in [sync-external-backup.sh](scripts/sync-external-backup.sh#L193) and [sync-external-backup.sh](scripts/sync-external-backup.sh#L241).
+- Backup schedule validation remains present in [ExternalBackupService.java](backend/src/main/java/com/nexora/service/ExternalBackupService.java#L125) and [sync-external-backup.sh](scripts/sync-external-backup.sh#L358).
+
+Runtime behavior and backend integration tests were not verified in this environment.

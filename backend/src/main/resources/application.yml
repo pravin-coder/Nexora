@@ -30,8 +30,8 @@ spring:
   servlet:
     multipart:
       enabled: true
-      max-file-size: ${MAX_FILE_SIZE:524288000}
-      max-request-size: ${MAX_REQUEST_SIZE:534773760}
+      max-file-size: ${MAX_FILE_SIZE:10737418240}
+      max-request-size: ${MAX_REQUEST_SIZE:10747904000}
       file-size-threshold: 1MB
       location: ${APP_TEMP_DIR:./data/tmp}
 
@@ -58,7 +58,7 @@ nexora:
   public-base-url: ${PUBLIC_BASE_URL:https://homeserver.tail9f57bb.ts.net}
   cors-allowed-origins: ${CORS_ALLOWED_ORIGINS:https://homeserver.tail9f57bb.ts.net,http://localhost:5173,http://tauri.localhost,https://tauri.localhost,capacitor://localhost,http://localhost,https://localhost}
   default-user-quota-bytes: ${DEFAULT_USER_QUOTA_BYTES:21474836480}
-  max-file-size-bytes: ${MAX_FILE_SIZE:524288000}
+  max-file-size-bytes: ${MAX_FILE_SIZE:10737418240}
   upload-chunk-size-bytes: ${UPLOAD_CHUNK_SIZE:5242880}
   disk-reserve-bytes: ${DISK_RESERVE_BYTES:5368709120}
   hard-disk-reserve: ${HARD_DISK_RESERVE:true}
@@ -73,7 +73,7 @@ nexora:
   rate-limit-upload-rpm: ${RATE_LIMIT_UPLOAD_RPM:120}
   trusted-proxies: ${NEXORA_TRUSTED_PROXIES:127.0.0.1,::1,0:0:0:0:0:0:0:1,172.16.0.0/12}
   jwt:
-    secret: ${JWT_SECRET:dev-only-insecure-secret-change-me-at-least-64-bytes-long-for-hs256-signing!!}
+    secret: ${JWT_SECRET:}
     access-ttl-minutes: ${JWT_ACCESS_TTL_MINUTES:15}
     refresh-ttl-days: ${JWT_REFRESH_TTL_DAYS:30}
     cookie-secure: ${COOKIE_SECURE:false}
@@ -94,7 +94,7 @@ nexora:
     redirect-uri: ${NEXORA_SSO_REDIRECT_URI:}
     scopes: ${NEXORA_SSO_SCOPES:openid profile email}
     allow-auto-provision: ${NEXORA_SSO_ALLOW_AUTO_PROVISION:true}
-    # Disabled by default; even when enabled, email_verified=true is strictly required before linking.
+    # Disabled by default; email_verified=true is required before linking or provisioning.
     allow-account-linking-by-email: ${NEXORA_SSO_AUTO_LINK_BY_EMAIL:false}
 
 logging:

@@ -301,6 +301,21 @@ public class SsoService {
         if (!notBlank(email)) {
             throw new ApiException(HttpStatus.BAD_REQUEST, "Email claim is required to provision a new account");
         }
+        if (!emailVerified) {
+            auditLogRepository.log(
+                    null,
+                    email,
+                    "SSO_USER_PROVISION_REJECTED",
+                    "USER",
+                    null,
+                    "Rejected OIDC provisioning because email_verified claim was not true",
+                    ip
+            );
+            throw new ApiException(
+                    HttpStatus.FORBIDDEN,
+                    "Cannot provision an account: email address is not verified by the identity provider"
+            );
+        }
 
         String userId = UUID.randomUUID().toString();
         String storageUuid = UUID.randomUUID().toString();

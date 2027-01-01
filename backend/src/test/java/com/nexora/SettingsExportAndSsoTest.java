@@ -116,7 +116,7 @@ class SettingsExportAndSsoTest {
         mockMvc.perform(get("/api/v1/settings")
                         .header("Authorization", "Bearer " + session.token()))
                 .andExpect(status().isOk())
-                .andExpect(jsonPath("$.theme").value("dark"))
+                .andExpect(jsonPath("$.theme").value("light"))
                 .andExpect(jsonPath("$.uploadConcurrency").value(1))
                 .andExpect(jsonPath("$.notificationsEnabled").value(true));
 

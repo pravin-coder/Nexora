@@ -1,5 +1,5 @@
-import { useEffect, useState } from 'react';
-import { useQuery } from '@tanstack/react-query';
+import { useEffect, useMemo, useState } from 'react';
+import { useInfiniteQuery } from '@tanstack/react-query';
 import { ChevronDown, ChevronRight, Folder, FolderOpen, HardDrive } from 'lucide-react';
 import { api } from '../lib/api';
 
@@ -104,13 +104,30 @@ function FolderBranch({
   onToggleExpand,
   onSelectPath,
 }: FolderBranchProps) {
-  const { data: items = [], isLoading } = useQuery({
+  const {
+    data: folderPages,
+    isLoading,
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  } = useInfiniteQuery({
     queryKey: ['folder-tree', parentId],
-    queryFn: () => api.listFiles(parentId, false, ''),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.listFilesPage({
+      parentId,
+      foldersOnly: true,
+      offset: pageParam,
+      limit: 100,
+    }),
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore ? lastPage.offset + lastPage.items.length : undefined,
     staleTime: 20_000,
   });
 
-  const folders = items.filter((item) => item.folder);
+  const folders = useMemo(
+    () => folderPages?.pages.flatMap((page) => page.items.filter((item) => item.folder)) ?? [],
+    [folderPages]
+  );
 
   if (isLoading && folders.length === 0) {
     return (
@@ -185,6 +202,17 @@ function FolderBranch({
           </div>
         );
       })}
+      {hasNextPage && (
+        <button
+          type="button"
+          onClick={() => void fetchNextPage()}
+          disabled={isFetchingNextPage}
+          className="py-1 text-left text-[10px] text-sky-400 hover:text-sky-300 disabled:opacity-50"
+          style={{ paddingLeft: `${depth * 14 + 22}px` }}
+        >
+          {isFetchingNextPage ? 'Loading...' : 'Load more folders'}
+        </button>
+      )}
     </div>
   );
 }

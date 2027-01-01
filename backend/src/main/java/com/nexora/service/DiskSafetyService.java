@@ -54,13 +54,21 @@ public class DiskSafetyService {
      * before filling the disk. In over-allocation mode, logs a warning and allows.
      */
     public void checkUploadHeadroom(long incomingBytes) {
+        checkPathHeadroom(storagePathService.getStorageRoot(), incomingBytes);
+        checkPathHeadroom(storagePathService.getTempDir(), incomingBytes);
+    }
+
+    public void checkStorageHeadroom(long incomingBytes) {
+        checkPathHeadroom(storagePathService.getStorageRoot(), incomingBytes);
+    }
+
+    private void checkPathHeadroom(Path path, long incomingBytes) {
         long reserve = getReserveBytes();
         if (reserve <= 0L) {
             return;
         }
         long required = Math.max(0L, incomingBytes) + reserve;
-        Path root = storagePathService.getStorageRoot();
-        long usable = readUsableSpace(root);
+        long usable = readUsableSpace(path);
         if (usable < 0L) {
             return;
         }
@@ -72,8 +80,8 @@ public class DiskSafetyService {
                 );
             }
             log.warn(
-                    "Disk headroom below configured reserve (usable={} bytes, required={} bytes), allowing upload because hard reserve is disabled",
-                    usable, required
+                    "Disk headroom below configured reserve for {} (usable={} bytes, required={} bytes), allowing upload because hard reserve is disabled",
+                    path, usable, required
             );
         }
     }

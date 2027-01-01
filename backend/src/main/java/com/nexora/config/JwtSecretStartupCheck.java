@@ -32,9 +32,7 @@ public class JwtSecretStartupCheck {
                 .map(p -> p.toLowerCase(Locale.ROOT))
                 .toList();
 
-        boolean isDevOrTest = profiles.contains("dev") || profiles.contains("test");
-        boolean isProd = profiles.contains("prod");
-        if (isDevOrTest && !isProd) {
+        if (profiles.contains("test") && !profiles.contains("prod")) {
             return;
         }
 
@@ -43,7 +41,7 @@ public class JwtSecretStartupCheck {
 
     public static void validateSecret(String secret) {
         if (secret == null || secret.isBlank()) {
-            throw new IllegalStateException("JWT_SECRET must be set to a strong non-empty value in production.");
+            throw new IllegalStateException("JWT_SECRET must be set to a strong non-empty value outside the test profile.");
         }
         String trimmed = secret.trim();
         if (trimmed.length() < MIN_SECRET_LENGTH) {

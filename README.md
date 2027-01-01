@@ -41,7 +41,7 @@ Project_Nexora/
    tailscale funnel --bg 8080
    ```
 
-Now opening `https://homeserver.tail9f57bb.ts.net/` serves the built React web app directly, while `/api/*` and `/actuator/*` proxy to the internal Spring Boot service with `X-Forwarded-Proto`, `X-Forwarded-For`, streaming uploads (`client_max_body_size 520m`, `proxy_request_buffering off`), and HTTP Range (`206`) downloads preserved.
+Now opening `https://homeserver.tail9f57bb.ts.net/` serves the built React web app directly, while `/api/*` and `/actuator/*` proxy to the internal Spring Boot service with `X-Forwarded-Proto`, `X-Forwarded-For`, streaming uploads (`client_max_body_size 10250m`, `proxy_request_buffering off`), and HTTP Range (`206`) downloads preserved. Set a strong `JWT_SECRET` in `.env` before starting the production stack.
 
 ## Local Development
 

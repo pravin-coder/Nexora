@@ -115,7 +115,7 @@ paths:
   /api/v1/files:
     get:
       tags: [Files]
-      summary: List items in a folder or trash
+      summary: Legacy unpaged list of items in a folder or trash
       security: [{ bearerAuth: [] }, { cookieAuth: [] }]
       parameters:
         - name: parentId
@@ -136,6 +136,87 @@ paths:
                 type: array
                 items:
                   $ref: '#/components/schemas/FileItem'
+
+  /api/v1/files/page:
+    get:
+      tags: [Files]
+      summary: Return a bounded page of files or folders
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      parameters:
+        - name: parentId
+          in: query
+          schema: { type: string, format: uuid }
+        - name: trashed
+          in: query
+          schema: { type: boolean, default: false }
+        - name: q
+          in: query
+          schema: { type: string }
+        - name: foldersOnly
+          in: query
+          schema: { type: boolean, default: false }
+        - name: sortBy
+          in: query
+          schema: { type: string, enum: [name, size, updated], default: name }
+        - name: sortDir
+          in: query
+          schema: { type: string, enum: [asc, desc], default: asc }
+        - name: limit
+          in: query
+          schema: { type: integer, minimum: 1, maximum: 100, default: 100 }
+        - name: offset
+          in: query
+          schema: { type: integer, minimum: 0, default: 0 }
+      responses:
+        '200':
+          description: A bounded page and total result count
+          content:
+            application/json:
+              schema:
+                type: object
+                required: [items, totalCount, offset, limit, hasMore]
+                properties:
+                  items:
+                    type: array
+                    items:
+                      $ref: '#/components/schemas/FileItem'
+                  totalCount: { type: integer, format: int64 }
+                  offset: { type: integer }
+                  limit: { type: integer }
+                  hasMore: { type: boolean }
+        '400':
+          description: Invalid paging or sorting parameters
+
+  /api/v1/files/lookup:
+    post:
+      tags: [Files]
+      summary: Find active children by exact names for upload conflict checks
+      security: [{ bearerAuth: [] }, { cookieAuth: [] }]
+      requestBody:
+        required: true
+        content:
+          application/json:
+            schema:
+              type: object
+              required: [names]
+              properties:
+                parentId: { type: string, format: uuid, nullable: true }
+                names:
+                  type: array
+                  minItems: 1
+                  maxItems: 500
+                  items: { type: string, minLength: 1 }
+      responses:
+        '200':
+          description: Matching active children
+          content:
+            application/json:
+              schema:
+                type: array
+                items:
+                  $ref: '#/components/schemas/FileItem'
+        '400':
+          description: Missing or invalid names
 
   /api/v1/files/folders:
     post:

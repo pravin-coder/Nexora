@@ -68,7 +68,16 @@ public class FileController {
         }
     }
 
+    public record FilePageDto(
+            List<FileItemDto> items,
+            long totalCount,
+            int offset,
+            int limit,
+            boolean hasMore
+    ) {}
+
     public record CreateFolderRequest(@NotBlank String name, String parentId) {}
+    public record FileNameLookupRequest(String parentId, List<String> names) {}
     public record UpdateItemRequest(String name, String parentId, Boolean moveToRoot) {}
     public record CopyItemRequest(String name, String parentId, Boolean copyToRoot) {}
 
@@ -160,6 +169,52 @@ public class FileController {
             @RequestParam(required = false) String q
     ) {
         return fileService.list(principal.userId(), parentId, trashed, q)
+                .stream()
+                .map(FileItemDto::from)
+                .toList();
+    }
+
+    @GetMapping("/page")
+    public FilePageDto listPage(
+            @AuthenticationPrincipal NexoraPrincipal principal,
+            @RequestParam(required = false) String parentId,
+            @RequestParam(defaultValue = "false") boolean trashed,
+            @RequestParam(required = false) String q,
+            @RequestParam(defaultValue = "false") boolean foldersOnly,
+            @RequestParam(defaultValue = "name") String sortBy,
+            @RequestParam(defaultValue = "asc") String sortDir,
+            @RequestParam(defaultValue = "100") int limit,
+            @RequestParam(defaultValue = "0") int offset
+    ) {
+        String normalizedDirection = sortDir.trim().toLowerCase(java.util.Locale.ROOT);
+        if (!normalizedDirection.equals("asc") && !normalizedDirection.equals("desc")) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "Invalid sort direction");
+        }
+        FileService.FilePage page = fileService.listPage(
+                principal.userId(),
+                parentId,
+                trashed,
+                q,
+                foldersOnly,
+                sortBy,
+                normalizedDirection.equals("desc"),
+                limit,
+                offset
+        );
+        List<FileItemDto> items = page.items().stream().map(FileItemDto::from).toList();
+        boolean hasMore = (long) page.offset() + items.size() < page.totalCount();
+        return new FilePageDto(items, page.totalCount(), page.offset(), page.limit(), hasMore);
+    }
+
+    @PostMapping("/lookup")
+    public List<FileItemDto> lookupByNames(
+            @AuthenticationPrincipal NexoraPrincipal principal,
+            @RequestBody(required = false) FileNameLookupRequest req
+    ) {
+        if (req == null) {
+            throw new ApiException(HttpStatus.BAD_REQUEST, "File names are required");
+        }
+        return fileService.findChildrenByNames(principal.userId(), req.parentId(), req.names())
                 .stream()
                 .map(FileItemDto::from)
                 .toList();

@@ -2,6 +2,7 @@ import { useState } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   Bell,
+  ChevronDown,
   Download,
   File as FileIcon,
   HardDrive,
@@ -117,17 +118,20 @@ export function SettingsView({
         )}
       </div>
 
-      <div className="p-4 sm:p-6 max-w-4xl space-y-6">
+      <div className="w-full max-w-7xl mx-auto p-4 sm:p-6 grid grid-cols-1 xl:grid-cols-2 gap-4 content-start">
         {/* Appearance */}
-        <section className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5 space-y-4">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Appearance</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Choose your preferred interface theme. Synced across your account and devices.
-            </p>
-          </div>
+        <details open className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5">
+          <summary className="flex cursor-pointer list-none items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Appearance</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Choose your preferred interface theme. Synced across your account and devices.
+              </p>
+            </div>
+            <ChevronDown className="nx-collapse-icon h-4 w-4 shrink-0 text-slate-500 transition-transform" />
+          </summary>
 
-          <div className="grid grid-cols-1 sm:grid-cols-2 gap-3">
+          <div className="mt-4 grid grid-cols-1 sm:grid-cols-2 gap-3">
             <button
               type="button"
               onClick={() => void savePreference({ theme: 'dark' })}
@@ -164,82 +168,90 @@ export function SettingsView({
               </div>
             </button>
           </div>
-        </section>
+        </details>
 
         {/* Upload & Notification Preferences */}
-        <section className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5 space-y-5">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Uploads &amp; Notifications</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Tune upload behavior for your network and server capacity.
-            </p>
-          </div>
+        <details open className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5">
+          <summary className="flex cursor-pointer list-none items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Uploads &amp; Notifications</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Tune upload behavior for your network and server capacity.
+              </p>
+            </div>
+            <ChevronDown className="nx-collapse-icon h-4 w-4 shrink-0 text-slate-500 transition-transform" />
+          </summary>
 
-          <div className="flex flex-wrap items-center justify-between gap-4">
-            <div className="flex items-start gap-3">
-              <UploadCloud className="h-4 w-4 text-sky-400 mt-0.5 shrink-0" />
-              <div>
-                <p className="text-xs font-semibold text-white">Default upload concurrency</p>
-                <p className="text-[11px] text-slate-400">
-                  1 is recommended for 2-core home servers to avoid timeouts and OOM spikes.
-                </p>
+          <div className="mt-5 space-y-5">
+            <div className="flex flex-wrap items-center justify-between gap-4">
+              <div className="flex items-start gap-3">
+                <UploadCloud className="h-4 w-4 text-sky-400 mt-0.5 shrink-0" />
+                <div>
+                  <p className="text-xs font-semibold text-white">Default upload concurrency</p>
+                  <p className="text-[11px] text-slate-400">
+                    1 is recommended for 2-core home servers to avoid timeouts and OOM spikes.
+                  </p>
+                </div>
+              </div>
+              <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900/70 p-1">
+                {[1, 2, 3].map((n) => (
+                  <button
+                    key={n}
+                    type="button"
+                    onClick={() => void savePreference({ uploadConcurrency: n })}
+                    className={`rounded-lg px-3 py-1 text-xs font-semibold transition tabular-nums ${
+                      uploadConcurrency === n
+                        ? 'bg-sky-500 text-white'
+                        : 'text-slate-400 hover:text-white'
+                    }`}
+                  >
+                    {n}
+                  </button>
+                ))}
               </div>
             </div>
-            <div className="flex items-center gap-1 rounded-xl border border-slate-800 bg-slate-900/70 p-1">
-              {[1, 2, 3].map((n) => (
-                <button
-                  key={n}
-                  type="button"
-                  onClick={() => void savePreference({ uploadConcurrency: n })}
-                  className={`rounded-lg px-3 py-1 text-xs font-semibold transition tabular-nums ${
-                    uploadConcurrency === n
-                      ? 'bg-sky-500 text-white'
-                      : 'text-slate-400 hover:text-white'
-                  }`}
-                >
-                  {n}
-                </button>
-              ))}
-            </div>
-          </div>
 
-          <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-800/80">
-            <div className="flex items-start gap-3">
-              <Bell className="h-4 w-4 text-emerald-400 mt-0.5 shrink-0" />
-              <div>
-                <p className="text-xs font-semibold text-white">Upload &amp; activity notifications</p>
-                <p className="text-[11px] text-slate-400">
-                  Show toast summaries when batches complete or require attention.
-                </p>
+            <div className="flex items-center justify-between gap-4 pt-4 border-t border-slate-800/80">
+              <div className="flex items-start gap-3">
+                <Bell className="h-4 w-4 text-emerald-400 mt-0.5 shrink-0" />
+                <div>
+                  <p className="text-xs font-semibold text-white">Upload &amp; activity notifications</p>
+                  <p className="text-[11px] text-slate-400">
+                    Show toast summaries when batches complete or require attention.
+                  </p>
+                </div>
               </div>
+              <button
+                type="button"
+                onClick={() => void savePreference({ notificationsEnabled: !notificationsEnabled })}
+                className={`rounded-full px-3.5 py-1 text-[11px] font-semibold border transition ${
+                  notificationsEnabled
+                    ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
+                    : 'bg-slate-900 border-slate-700 text-slate-400'
+                }`}
+              >
+                {notificationsEnabled ? 'Enabled' : 'Muted'}
+              </button>
             </div>
-            <button
-              type="button"
-              onClick={() => void savePreference({ notificationsEnabled: !notificationsEnabled })}
-              className={`rounded-full px-3.5 py-1 text-[11px] font-semibold border transition ${
-                notificationsEnabled
-                  ? 'bg-emerald-500/15 border-emerald-500/35 text-emerald-300'
-                  : 'bg-slate-900 border-slate-700 text-slate-400'
-              }`}
-            >
-              {notificationsEnabled ? 'Enabled' : 'Muted'}
-            </button>
           </div>
-        </section>
+        </details>
 
         {/* Storage Summary */}
-        <section className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5 space-y-4">
-          <div className="flex items-center justify-between">
+        <details open className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
             <div className="flex items-center gap-2.5">
               <HardDrive className="h-4 w-4 text-sky-400" />
               <h3 className="text-sm font-semibold text-white">Storage Summary</h3>
             </div>
-            <span className="text-xs text-slate-400 tabular-nums">
-              {formatBytes(usedBytes)} / {formatBytes(quotaBytes)} ({usedPct}%)
-            </span>
-          </div>
+            <div className="flex items-center gap-3">
+              <span className="text-xs text-slate-400 tabular-nums">
+                {formatBytes(usedBytes)} / {formatBytes(quotaBytes)} ({usedPct}%)
+              </span>
+              <ChevronDown className="nx-collapse-icon h-4 w-4 shrink-0 text-slate-500 transition-transform" />
+            </div>
+          </summary>
 
-          <div className="h-2 w-full rounded-full bg-slate-800 overflow-hidden">
+          <div className="mt-4 h-2 w-full rounded-full bg-slate-800 overflow-hidden">
             <div
               className={`h-full transition-all ${
                 usedPct > 90 ? 'bg-rose-500' : usedPct > 75 ? 'bg-amber-500' : 'bg-sky-500'
@@ -272,18 +284,21 @@ export function SettingsView({
               />
             </div>
           )}
-        </section>
+        </details>
 
         {/* Data Portability */}
-        <section className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5 space-y-4">
-          <div>
-            <h3 className="text-sm font-semibold text-white">Export All Data</h3>
-            <p className="text-xs text-slate-400 mt-0.5">
-              Download a full ZIP archive of your files streamed directly from disk with zero quality loss.
-            </p>
-          </div>
+        <details open className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5">
+          <summary className="flex cursor-pointer list-none items-start justify-between gap-3">
+            <div>
+              <h3 className="text-sm font-semibold text-white">Export All Data</h3>
+              <p className="text-xs text-slate-400 mt-0.5">
+                Download a full ZIP archive of your files streamed directly from disk with zero quality loss.
+              </p>
+            </div>
+            <ChevronDown className="nx-collapse-icon h-4 w-4 shrink-0 text-slate-500 transition-transform" />
+          </summary>
 
-          <div className="flex flex-wrap items-center justify-between gap-4">
+          <div className="mt-4 flex flex-wrap items-center justify-between gap-4">
             <label className="inline-flex items-center gap-2 text-xs text-slate-300 cursor-pointer">
               <input
                 type="checkbox"
@@ -313,12 +328,15 @@ export function SettingsView({
               )}
             </button>
           </div>
-        </section>
+        </details>
 
         {/* Account Security */}
-        <section className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5 space-y-3">
-          <h3 className="text-sm font-semibold text-white">Account Security</h3>
-          <div className="flex flex-wrap gap-2">
+        <details open className="rounded-2xl border border-slate-800/80 bg-[#0d121c]/80 p-5">
+          <summary className="flex cursor-pointer list-none items-center justify-between gap-3">
+            <h3 className="text-sm font-semibold text-white">Account Security</h3>
+            <ChevronDown className="nx-collapse-icon h-4 w-4 shrink-0 text-slate-500 transition-transform" />
+          </summary>
+          <div className="mt-4 flex flex-wrap gap-2">
             <button
               type="button"
               onClick={onOpenSecurityModal}
@@ -336,7 +354,7 @@ export function SettingsView({
               Sign out all devices
             </button>
           </div>
-        </section>
+        </details>
       </div>
     </div>
   );

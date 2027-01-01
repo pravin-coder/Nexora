@@ -101,7 +101,28 @@ body {
   color: #64748b;
 }
 
+:root[data-theme="light"] .text-sky-200,
+:root[data-theme="light"] .text-sky-300 {
+  color: #0369a1;
+}
+
+:root[data-theme="light"] .text-emerald-200,
+:root[data-theme="light"] .text-emerald-300 {
+  color: #047857;
+}
+
+:root[data-theme="light"] .text-rose-200,
+:root[data-theme="light"] .text-rose-300 {
+  color: #be123c;
+}
+
+:root[data-theme="light"] .text-violet-200,
+:root[data-theme="light"] .text-violet-300 {
+  color: #6d28d9;
+}
+
 :root[data-theme="light"] .bg-\[\#0b0f18\],
+:root[data-theme="light"] .bg-\[\#0b0f18\]\/70,
 :root[data-theme="light"] .bg-\[\#0b0f18\]\/80,
 :root[data-theme="light"] .bg-\[\#0b0f18\]\/90,
 :root[data-theme="light"] .bg-\[\#0b0f18\]\/95,
@@ -111,6 +132,13 @@ body {
 :root[data-theme="light"] .bg-\[\#0e131e\]\/80,
 :root[data-theme="light"] .bg-\[\#0e131e\]\/95,
 :root[data-theme="light"] .bg-\[\#0f141f\] {
+  background-color: #ffffff;
+}
+
+:root[data-theme="light"] .bg-\[\#0e131d\],
+:root[data-theme="light"] .bg-\[\#0e1518\]\/95,
+:root[data-theme="light"] .bg-\[\#191014\]\/95,
+:root[data-theme="light"] .bg-\[\#0e1420\]\/95 {
   background-color: #ffffff;
 }
 
@@ -163,8 +191,41 @@ body {
 
 /* Keep explicit button text crisp on saturated accent buttons */
 :root[data-theme="light"] button.bg-sky-500,
+:root[data-theme="light"] button.bg-rose-500,
+:root[data-theme="light"] button.bg-emerald-500,
 :root[data-theme="light"] button.from-sky-500 {
   color: #ffffff;
+}
+
+:root[data-theme="light"] .nx-auth-showcase .text-white {
+  color: #f8fafc;
+}
+
+:root[data-theme="light"] .nx-auth-showcase .text-slate-100,
+:root[data-theme="light"] .nx-auth-showcase .text-slate-200,
+:root[data-theme="light"] .nx-auth-showcase .text-slate-300 {
+  color: #e2e8f0;
+}
+
+:root[data-theme="light"] .nx-auth-showcase .text-slate-400 {
+  color: #cbd5e1;
+}
+
+:root[data-theme="light"] .nx-auth-showcase .text-slate-500 {
+  color: #94a3b8;
+}
+
+:root[data-theme="light"] .nx-auth-showcase .border-slate-800\/80,
+:root[data-theme="light"] .nx-auth-showcase .border-slate-800\/70 {
+  border-color: rgba(148, 163, 184, 0.28);
+}
+
+details > summary::-webkit-details-marker {
+  display: none;
+}
+
+details[open] > summary .nx-collapse-icon {
+  transform: rotate(180deg);
 }
 
 /* Safe-area padding helpers for notched mobile APK screens */

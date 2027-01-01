@@ -30,6 +30,14 @@ export interface FileItem {
   updatedAt: string;
 }
 
+export interface FilePage {
+  items: FileItem[];
+  totalCount: number;
+  offset: number;
+  limit: number;
+  hasMore: boolean;
+}
+
 export interface UserSettings {
   theme: 'dark' | 'light';
   uploadConcurrency: number;
@@ -751,6 +759,35 @@ export const api = {
     if (q.trim()) params.set('q', q.trim());
     const qs = params.toString();
     return request<FileItem[]>(`/api/v1/files${qs ? `?${qs}` : ''}`);
+  },
+
+  listFilesPage(options: {
+    parentId?: string | null;
+    trashed?: boolean;
+    q?: string;
+    foldersOnly?: boolean;
+    sortBy?: 'name' | 'size' | 'updated';
+    sortDir?: 'asc' | 'desc';
+    offset?: number;
+    limit?: number;
+  }): Promise<FilePage> {
+    const params = new URLSearchParams();
+    if (options.parentId) params.set('parentId', options.parentId);
+    if (options.trashed) params.set('trashed', 'true');
+    if (options.q?.trim()) params.set('q', options.q.trim());
+    if (options.foldersOnly) params.set('foldersOnly', 'true');
+    if (options.sortBy) params.set('sortBy', options.sortBy);
+    if (options.sortDir) params.set('sortDir', options.sortDir);
+    params.set('offset', String(options.offset ?? 0));
+    params.set('limit', String(options.limit ?? 100));
+    return request<FilePage>(`/api/v1/files/page?${params.toString()}`);
+  },
+
+  lookupFiles(parentId: string | null, names: string[]): Promise<FileItem[]> {
+    return request<FileItem[]>('/api/v1/files/lookup', {
+      method: 'POST',
+      body: JSON.stringify({ parentId, names }),
+    });
   },
 
   createFolder(name: string, parentId: string | null): Promise<FileItem> {

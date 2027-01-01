@@ -18,6 +18,9 @@ services:
       APP_TEMP_DIR: /data/tmp
       BACKUP_SYNC_DIR: /data/backup-sync
       SPRING_PROFILES_ACTIVE: prod
+      JWT_SECRET: "${JWT_SECRET:?Set JWT_SECRET in .env (generate with openssl rand -base64 64)}"
+      MAX_FILE_SIZE: "${MAX_FILE_SIZE:-10737418240}"
+      MAX_REQUEST_SIZE: "${MAX_REQUEST_SIZE:-10747904000}"
       NEXORA_SSO_ENABLED: "${NEXORA_SSO_ENABLED:-false}"
       NEXORA_SSO_PROVIDER: "${NEXORA_SSO_PROVIDER:-oidc}"
       NEXORA_SSO_CLIENT_ID: "${NEXORA_SSO_CLIENT_ID:-}"

@@ -37,7 +37,7 @@ function readInitialTheme(): 'dark' | 'light' {
   } catch {
     // ignore storage restrictions
   }
-  return 'dark';
+  return 'light';
 }
 
 export default function App() {

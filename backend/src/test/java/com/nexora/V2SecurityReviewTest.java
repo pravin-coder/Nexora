@@ -109,6 +109,88 @@ class V2SecurityReviewTest {
     }
 
     @Test
+    void ssoAutoProvisionRejectsUnverifiedEmail() {
+        String email = "sso-unverified-provision@example.com";
+        boolean originalPolicy = ssoService.getStatus().allowAutoProvision();
+        ssoService.updatePolicy(null, true, null);
+        try {
+            ApiException ex = assertThrows(ApiException.class, () ->
+                    ssoService.resolveOrProvisionUser(
+                            "sub-unverified-provision", email, false, "Unverified", "127.0.0.1"
+                    ));
+            assertEquals(403, ex.getStatus().value());
+            assertTrue(userRepository.findByEmail(email).isEmpty());
+
+            UserRecord created = ssoService.resolveOrProvisionUser(
+                    "sub-verified-provision", email, true, "Verified", "127.0.0.1"
+            );
+            assertEquals(email, created.email());
+            assertTrue(userRepository.findByEmail(email).isPresent());
+        } finally {
+            ssoService.updatePolicy(null, originalPolicy, null);
+        }
+    }
+
+    @Test
+    void filesPageReturnsBoundedRowsAndFoldersOnlyResults() throws Exception {
+        AuthSession session = register("files-page@example.com", "Files Page");
+        mockMvc.perform(post("/api/v1/files/folders")
+                        .header("Authorization", "Bearer " + session.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"name":"Folder"}
+                                """))
+                .andExpect(status().isCreated());
+        for (String fileName : new String[]{"a.txt", "b.txt", "c.txt"}) {
+            mockMvc.perform(multipart("/api/v1/files/upload")
+                            .file(new MockMultipartFile("file", fileName, "text/plain", fileName.getBytes(StandardCharsets.UTF_8)))
+                            .header("Authorization", "Bearer " + session.token()))
+                    .andExpect(status().isCreated());
+        }
+
+        mockMvc.perform(get("/api/v1/files/page")
+                        .param("limit", "2")
+                        .header("Authorization", "Bearer " + session.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(2))
+                .andExpect(jsonPath("$.totalCount").value(4))
+                .andExpect(jsonPath("$.hasMore").value(true));
+
+        mockMvc.perform(get("/api/v1/files/page")
+                        .param("foldersOnly", "true")
+                        .header("Authorization", "Bearer " + session.token()))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.items.length()").value(1))
+                .andExpect(jsonPath("$.items[0].folder").value(true))
+                .andExpect(jsonPath("$.totalCount").value(1))
+                .andExpect(jsonPath("$.hasMore").value(false));
+
+        mockMvc.perform(post("/api/v1/files/lookup")
+                        .header("Authorization", "Bearer " + session.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"names":["a.txt","missing.txt"]}
+                                """))
+                .andExpect(status().isOk())
+                .andExpect(jsonPath("$.length()").value(1))
+                .andExpect(jsonPath("$[0].name").value("a.txt"));
+    }
+
+    @Test
+    void chunkedUploadAcceptsFullTenGibibyteLimit() throws Exception {
+        AuthSession session = register("ten-gib-upload@example.com", "10 GiB Upload");
+        mockMvc.perform(post("/api/v1/uploads/init")
+                        .header("Authorization", "Bearer " + session.token())
+                        .contentType(MediaType.APPLICATION_JSON)
+                        .content("""
+                                {"fileName":"large.bin","mimeType":"application/octet-stream","totalSize":10737418240,"totalChunks":2048}
+                                """))
+                .andExpect(status().isCreated())
+                .andExpect(jsonPath("$.totalSize").value(10737418240L))
+                .andExpect(jsonPath("$.totalChunks").value(2048));
+    }
+
+    @Test
     void trashedFolderRejectsUploadCreateFolderMoveAndCopy() throws Exception {
         AuthSession session = register("trashed-target@example.com", "Trashed Target");
 

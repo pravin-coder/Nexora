@@ -13,7 +13,7 @@ public class NexoraProperties {
     private String publicBaseUrl = "https://homeserver.tail9f57bb.ts.net";
     private String corsAllowedOrigins = "https://homeserver.tail9f57bb.ts.net,http://localhost:5173";
     private long defaultUserQuotaBytes = 21474836480L;
-    private long maxFileSizeBytes = 524288000L;
+    private long maxFileSizeBytes = 10737418240L;
     private long uploadChunkSizeBytes = 5242880L;
     private long diskReserveBytes = 5368709120L; // 5 GiB default headroom reserve
     private boolean hardDiskReserve = true;
@@ -32,7 +32,7 @@ public class NexoraProperties {
     private Sso sso = new Sso();
 
     public static class Jwt {
-        private String secret = "dev-only-insecure-secret-change-me-at-least-64-bytes-long-for-hs256-signing!!";
+        private String secret = "";
         private long accessTtlMinutes = 15;
         private long refreshTtlDays = 30;
         private boolean cookieSecure = false;

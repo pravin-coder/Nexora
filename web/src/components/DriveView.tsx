@@ -1,5 +1,5 @@
-import { useMemo, useRef, useState, type DragEvent } from 'react';
-import { useQuery, useQueryClient } from '@tanstack/react-query';
+import { useEffect, useMemo, useRef, useState, type DragEvent } from 'react';
+import { useInfiniteQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
   ArrowDown,
@@ -36,7 +36,7 @@ import { api, formatBytes, type FileItem } from '../lib/api';
 import { FolderTree } from './FolderTree';
 import { Modal } from './Modal';
 import { useToast } from './Toast';
-import { useUploadQueue } from './UploadQueue';
+import { useUploadQueue, type UploadRequest } from './UploadQueue';
 
 interface DriveViewProps {
   trashed?: boolean;
@@ -52,6 +52,21 @@ type TypeFilter = 'all' | 'folders' | 'images' | 'videos' | 'audio' | 'documents
 type DateFilter = 'all' | 'today' | '7d' | '30d';
 type SizeFilter = 'all' | 'small' | 'medium' | 'large';
 type SortField = 'name' | 'size' | 'updated';
+type DuplicateChoice = 'replace' | 'skip' | 'cancel';
+const DRIVE_PAGE_SIZE = 100;
+
+interface UploadCandidate {
+  file: File;
+  relativePath: string;
+}
+
+function isFileSystemFileEntry(entry: FileSystemEntry): entry is FileSystemFileEntry {
+  return entry.isFile;
+}
+
+function isFileSystemDirectoryEntry(entry: FileSystemEntry): entry is FileSystemDirectoryEntry {
+  return entry.isDirectory;
+}
 
 function getFileIcon(item: FileItem, large = false) {
   const sizeClass = large ? 'h-8 w-8' : 'h-4 w-4';
@@ -108,7 +123,6 @@ function matchesDateFilter(item: FileItem, filter: DateFilter): boolean {
 
 function matchesSizeFilter(item: FileItem, filter: SizeFilter): boolean {
   if (filter === 'all') return true;
-  if (item.folder) return false;
   const mb = item.sizeBytes / (1024 * 1024);
   if (filter === 'small') return mb < 1;
   if (filter === 'medium') return mb >= 1 && mb <= 50;
@@ -119,8 +133,11 @@ function matchesSizeFilter(item: FileItem, filter: SizeFilter): boolean {
 export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps) {
   const queryClient = useQueryClient();
   const { notify } = useToast();
-  const { enqueueFiles } = useUploadQueue();
+  const { enqueueUploads } = useUploadQueue();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const folderInputRef = useRef<HTMLInputElement>(null);
+  const duplicateChoiceRef = useRef<((choice: DuplicateChoice) => void) | null>(null);
+  const uploadPreparingRef = useRef(false);
   const dragDepthRef = useRef(0);
 
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
@@ -150,25 +167,85 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   const [moveCrumbs, setMoveCrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
   const [deleteTargets, setDeleteTargets] = useState<FileItem[]>([]);
   const [actionBusy, setActionBusy] = useState(false);
+  const [uploadPreparing, setUploadPreparing] = useState(false);
+  const [duplicatePrompt, setDuplicatePrompt] = useState<{
+    name: string;
+    destination: string;
+    count: number;
+    inSelection: boolean;
+  } | null>(null);
 
   const currentParentId = trashed ? null : breadcrumbs[breadcrumbs.length - 1].id;
 
+  useEffect(() => {
+    folderInputRef.current?.setAttribute('webkitdirectory', '');
+    folderInputRef.current?.setAttribute('directory', '');
+  }, []);
+
+  useEffect(() => {
+    setSelectedIds(new Set());
+  }, [currentParentId, trashed, search]);
+
   const {
-    data: rawItems = [],
+    data: filePages,
     isLoading,
     isError,
     error,
     refetch,
-  } = useQuery({
-    queryKey: ['files', currentParentId, trashed, search],
-    queryFn: () => api.listFiles(currentParentId, trashed, search),
+    hasNextPage,
+    isFetchingNextPage,
+    fetchNextPage,
+  } = useInfiniteQuery({
+    queryKey: ['files', currentParentId, trashed, search, sortField, sortDir],
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.listFilesPage({
+      parentId: currentParentId,
+      trashed,
+      q: search,
+      sortBy: sortField,
+      sortDir,
+      offset: pageParam,
+      limit: DRIVE_PAGE_SIZE,
+    }),
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore ? lastPage.offset + lastPage.items.length : undefined,
   });
 
-  const { data: moveFolderItems = [], isLoading: moveFoldersLoading } = useQuery({
+  const rawItems = useMemo(
+    () => filePages?.pages.flatMap((page) => page.items) ?? [],
+    [filePages]
+  );
+  const totalCount = filePages?.pages[0]?.totalCount ?? 0;
+
+  const {
+    data: moveFolderPages,
+    isLoading: moveFoldersLoading,
+    hasNextPage: moveFoldersHasMore,
+    isFetchingNextPage: moveFoldersFetchingNextPage,
+    fetchNextPage: fetchNextMoveFolders,
+  } = useInfiniteQuery({
     queryKey: ['move-folders', moveBrowseId],
-    queryFn: () => api.listFiles(moveBrowseId, false, ''),
+    initialPageParam: 0,
+    queryFn: ({ pageParam }) => api.listFilesPage({
+      parentId: moveBrowseId,
+      foldersOnly: true,
+      offset: pageParam,
+      limit: DRIVE_PAGE_SIZE,
+    }),
+    getNextPageParam: (lastPage) =>
+      lastPage.hasMore ? lastPage.offset + lastPage.items.length : undefined,
     enabled: moveTargets.length > 0,
   });
+  const moveFolderItems = useMemo(
+    () => moveFolderPages?.pages.flatMap((page) => page.items) ?? [],
+    [moveFolderPages]
+  );
+
+  useEffect(() => {
+    if (!detailItem) return;
+    const updated = rawItems.find((item) => item.id === detailItem.id);
+    if (updated && updated !== detailItem) setDetailItem(updated);
+  }, [rawItems, detailItem]);
 
   const items = useMemo(() => {
     const filtered = rawItems.filter(
@@ -193,8 +270,8 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   }, [rawItems, typeFilter, dateFilter, sizeFilter, sortField, sortDir]);
 
   const totalSize = useMemo(
-    () => items.reduce((sum, item) => sum + (item.folder ? 0 : item.sizeBytes), 0),
-    [items]
+    () => items.reduce((sum, item) => sum + ((trashed || search.trim()) && item.folder ? 0 : item.sizeBytes), 0),
+    [items, search, trashed]
   );
 
   const allSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
@@ -204,11 +281,11 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
   );
 
   function refresh() {
-    void queryClient.invalidateQueries({ queryKey: ['files'] });
-    void queryClient.invalidateQueries({ queryKey: ['folder-tree'] });
-    void queryClient.invalidateQueries({ queryKey: ['photos'] });
-    void queryClient.invalidateQueries({ queryKey: ['audio'] });
-    void queryClient.invalidateQueries({ queryKey: ['move-folders'] });
+    void queryClient.resetQueries({ queryKey: ['files'] });
+    void queryClient.resetQueries({ queryKey: ['folder-tree'] });
+    void queryClient.resetQueries({ queryKey: ['photos'] });
+    void queryClient.resetQueries({ queryKey: ['audio'] });
+    void queryClient.resetQueries({ queryKey: ['move-folders'] });
     onUserStatsChange();
   }
 
@@ -246,18 +323,223 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
     }
   }
 
-  function handleQueueUpload(files: File[]) {
-    if (files.length === 0 || trashed) return;
-    enqueueFiles(files, currentParentId);
+  function askDuplicateChoice(prompt: {
+    name: string;
+    destination: string;
+    count: number;
+    inSelection: boolean;
+  }): Promise<DuplicateChoice> {
+    return new Promise((resolve) => {
+      duplicateChoiceRef.current = resolve;
+      setDuplicatePrompt(prompt);
+    });
   }
 
-  function handleDrop(e: DragEvent) {
+  function resolveDuplicateChoice(choice: DuplicateChoice) {
+    const resolve = duplicateChoiceRef.current;
+    duplicateChoiceRef.current = null;
+    setDuplicatePrompt(null);
+    resolve?.(choice);
+  }
+
+  async function handleQueueUpload(candidates: UploadCandidate[]) {
+    if (candidates.length === 0 || trashed || uploadPreparingRef.current) return;
+    uploadPreparingRef.current = true;
+    setUploadPreparing(true);
+    const createdFolders: FileItem[] = [];
+    try {
+      const parentKey = (id: string | null) => id ?? '__root__';
+      const childrenByName = new Map<string, Map<string, FileItem[]>>();
+      const lookupChildren = async (parentId: string | null, names: string[]) => {
+        const parent = parentKey(parentId);
+        let byName = childrenByName.get(parent);
+        if (!byName) {
+          byName = new Map();
+          childrenByName.set(parent, byName);
+        }
+        const missingNames = [...new Set(names)].filter((name) => !byName!.has(name));
+        for (let start = 0; start < missingNames.length; start += 500) {
+          const batch = missingNames.slice(start, start + 500);
+          for (const name of batch) byName.set(name, []);
+          const found = await api.lookupFiles(parentId, batch);
+          for (const item of found) {
+            byName.get(item.name)?.push(item);
+          }
+        }
+        return names.flatMap((name) => byName!.get(name) ?? []);
+      };
+      const prepared: Array<{
+        candidate: UploadCandidate;
+        destinationId: string | null;
+        destination: string;
+        fileName: string;
+      }> = [];
+      const requests: Array<UploadRequest | null> = [];
+      const plannedByName = new Map<string, number>();
+
+      for (const candidate of candidates) {
+        const segments = candidate.relativePath
+          .replace(/\\/g, '/')
+          .split('/')
+          .filter(Boolean);
+        if (segments.length === 0 || segments.some((segment) => segment === '.' || segment === '..')) {
+          throw new Error(`Invalid folder path for "${candidate.file.name}"`);
+        }
+
+        let destinationId = currentParentId;
+        const destinationParts = breadcrumbs.map((crumb) => crumb.name);
+        for (const folderName of segments.slice(0, -1)) {
+          const siblings = await lookupChildren(destinationId, [folderName]);
+          const existing = siblings.find((item) => item.folder) ?? siblings[0];
+          if (existing) {
+            if (!existing.folder) {
+              throw new Error(`A file named "${folderName}" already exists in the upload path`);
+            }
+            destinationId = existing.id;
+          } else {
+            const created = await api.createFolder(folderName, destinationId);
+            createdFolders.push(created);
+            const parentChildren = childrenByName.get(parentKey(destinationId)) ?? new Map<string, FileItem[]>();
+            parentChildren.set(folderName, [created]);
+            childrenByName.set(parentKey(destinationId), parentChildren);
+            destinationId = created.id;
+            childrenByName.set(parentKey(destinationId), new Map());
+          }
+          destinationParts.push(folderName);
+        }
+
+        const fileName = segments[segments.length - 1];
+        prepared.push({
+          candidate,
+          destinationId,
+          destination: destinationParts.join(' / '),
+          fileName,
+        });
+      }
+
+      const namesByParent = new Map<string, { parentId: string | null; names: Set<string> }>();
+      for (const item of prepared) {
+        const key = parentKey(item.destinationId);
+        const group = namesByParent.get(key) ?? { parentId: item.destinationId, names: new Set<string>() };
+        group.names.add(item.fileName);
+        namesByParent.set(key, group);
+      }
+      for (const group of namesByParent.values()) {
+        await lookupChildren(group.parentId, [...group.names]);
+      }
+
+      for (const item of prepared) {
+        const existingFiles = (childrenByName.get(parentKey(item.destinationId))?.get(item.fileName) ?? [])
+          .filter((child) => !child.folder);
+        const plannedKey = `${parentKey(item.destinationId)}\u0000${item.fileName}`;
+        const priorIndex = plannedByName.get(plannedKey);
+        const hasConflict = existingFiles.length > 0 || priorIndex !== undefined;
+
+        let replaceIds: string[] = [];
+        if (hasConflict) {
+          const choice = await askDuplicateChoice({
+            name: item.fileName,
+            destination: item.destination,
+            count: existingFiles.length || 1,
+            inSelection: priorIndex !== undefined,
+          });
+          if (choice === 'cancel') {
+            await removeCreatedFolders(createdFolders);
+            if (createdFolders.length > 0) refresh();
+            return;
+          }
+          if (choice === 'skip') continue;
+          if (priorIndex !== undefined) requests[priorIndex] = null;
+          replaceIds = existingFiles.map((item) => item.id);
+        }
+
+        const requestIndex = requests.length;
+        requests.push({
+          file: item.candidate.file,
+          parentId: item.destinationId,
+          relativePath: item.candidate.relativePath,
+          replaceIds,
+        });
+        plannedByName.set(plannedKey, requestIndex);
+      }
+
+      const queued = requests.filter((request): request is UploadRequest => request !== null);
+      if (queued.length > 0) {
+        enqueueUploads(queued);
+      }
+      if (createdFolders.length > 0) refresh();
+    } catch (err) {
+      await removeCreatedFolders(createdFolders);
+      if (createdFolders.length > 0) refresh();
+      notify('error', 'Could not prepare upload', err instanceof Error ? err.message : undefined);
+    } finally {
+      uploadPreparingRef.current = false;
+      setUploadPreparing(false);
+    }
+  }
+
+  async function removeCreatedFolders(folders: FileItem[]) {
+    const createdIds = new Set(folders.map((folder) => folder.id));
+    const roots = folders.filter((folder) => !folder.parentId || !createdIds.has(folder.parentId));
+    for (const folder of roots) {
+      try {
+        await api.deleteItem(folder.id, true);
+      } catch (err) {
+        notify(
+          'error',
+          `Could not remove empty folder "${folder.name}"`,
+          err instanceof Error ? err.message : undefined
+        );
+      }
+    }
+  }
+
+  async function collectEntryFiles(
+    entry: FileSystemEntry,
+    parentPath = ''
+  ): Promise<UploadCandidate[]> {
+    const relativePath = [parentPath, entry.name].filter(Boolean).join('/');
+    if (isFileSystemFileEntry(entry)) {
+      const file = await new Promise<File>((resolve, reject) => {
+        entry.file(resolve, reject);
+      });
+      return [{ file, relativePath }];
+    }
+    if (!isFileSystemDirectoryEntry(entry)) return [];
+
+    const reader = entry.createReader();
+    const entries: FileSystemEntry[] = [];
+    while (true) {
+      const batch = await new Promise<FileSystemEntry[]>((resolve, reject) => {
+        reader.readEntries(resolve, reject);
+      });
+      if (batch.length === 0) break;
+      entries.push(...batch);
+    }
+    const nested = await Promise.all(entries.map((child) => collectEntryFiles(child, relativePath)));
+    return nested.flat();
+  }
+
+  async function handleDrop(e: DragEvent) {
     e.preventDefault();
     dragDepthRef.current = 0;
     setDragActive(false);
     if (trashed) return;
-    const files = Array.from(e.dataTransfer.files);
-    handleQueueUpload(files);
+    try {
+      const items = Array.from(e.dataTransfer.items);
+      const entries = items.map((item) => item.webkitGetAsEntry()).filter(
+        (entry): entry is FileSystemEntry => entry !== null
+      );
+      const candidates = entries.length > 0
+        ? (await Promise.all(entries.map((entry) => collectEntryFiles(entry)))).flat()
+        : Array.from(e.dataTransfer.files).map((file) => ({
+            file,
+            relativePath: file.webkitRelativePath || file.name,
+          }));
+      await handleQueueUpload(candidates);
+    } catch (err) {
+      notify('error', 'Could not read dropped files', err instanceof Error ? err.message : undefined);
+    }
   }
 
   async function submitCreateFolder() {
@@ -310,7 +592,8 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
     if (moveTargets.length === 0) return;
     setActionBusy(true);
     let succeeded = 0;
-    let failed = 0;
+    const failedTargets: FileItem[] = [];
+    const succeededIds = new Set<string>();
     for (const target of moveTargets) {
       try {
         if (folderPickerMode === 'copy') {
@@ -319,8 +602,9 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
           await api.moveItem(target.id, moveBrowseId);
         }
         succeeded++;
+        succeededIds.add(target.id);
       } catch (err) {
-        failed++;
+        failedTargets.push(target);
         notify(
           'error',
           `Failed to ${folderPickerMode} "${target.name}"`,
@@ -329,9 +613,9 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
       }
     }
     setActionBusy(false);
-    setMoveTargets([]);
-    setSelectedIds(new Set());
-    if (folderPickerMode === 'move' && detailItem && moveTargets.some((t) => t.id === detailItem.id)) {
+    setMoveTargets(failedTargets);
+    setSelectedIds(new Set(failedTargets.map((target) => target.id)));
+    if (folderPickerMode === 'move' && detailItem && succeededIds.has(detailItem.id)) {
       setDetailItem(null);
     }
     if (succeeded > 0) {
@@ -341,7 +625,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
         `${folderPickerMode === 'copy' ? 'Copied' : 'Moved'} ${succeeded} item${succeeded === 1 ? '' : 's'} to ${destName}`
       );
       refresh();
-    } else if (failed === 0) {
+    } else if (failedTargets.length === 0) {
       refresh();
     }
   }
@@ -542,8 +826,9 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                 </ol>
               </nav>
             )}
-            <span className="ml-2 hidden sm:inline text-xs text-slate-500 tabular-nums">
-              {items.length} item{items.length === 1 ? '' : 's'}
+              <span className="ml-2 hidden sm:inline text-xs text-slate-500 tabular-nums">
+                {items.length} shown
+                {rawItems.length < totalCount ? ` · ${rawItems.length} loaded of ${totalCount}` : ` item${items.length === 1 ? '' : 's'}`}
               {totalSize > 0 ? ` · ${formatBytes(totalSize)}` : ''}
             </span>
           </div>
@@ -607,11 +892,23 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
 
                 <button
                   type="button"
+                  disabled={uploadPreparing}
                   onClick={() => fileInputRef.current?.click()}
-                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-500 hover:from-sky-400 hover:to-blue-400 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg shadow-sky-500/20 transition"
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-500 hover:from-sky-400 hover:to-blue-400 disabled:opacity-60 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg shadow-sky-500/20 transition"
                 >
                   <Upload className="h-3.5 w-3.5" />
                   <span>Upload</span>
+                </button>
+                <button
+                  type="button"
+                  disabled={uploadPreparing}
+                  onClick={() => folderInputRef.current?.click()}
+                  aria-label="Upload folder"
+                  title="Upload folder and its contents"
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900 hover:bg-slate-800 disabled:opacity-60 px-2.5 sm:px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                >
+                  <FolderTreeIcon className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">Upload folder</span>
                 </button>
                 <input
                   ref={fileInputRef}
@@ -622,7 +919,24 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                     // Snapshot FileList synchronously before clearing the input value.
                     const picked = Array.from(e.target.files ?? []);
                     e.target.value = '';
-                    handleQueueUpload(picked);
+                    void handleQueueUpload(picked.map((file) => ({
+                      file,
+                      relativePath: file.webkitRelativePath || file.name,
+                    })));
+                  }}
+                />
+                <input
+                  ref={folderInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    const picked = Array.from(e.target.files ?? []);
+                    e.target.value = '';
+                    void handleQueueUpload(picked.map((file) => ({
+                      file,
+                      relativePath: file.webkitRelativePath || file.name,
+                    })));
                   }}
                 />
               </>
@@ -833,6 +1147,18 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                 Retry
               </button>
             </div>
+          ) : items.length === 0 && hasNextPage ? (
+            <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-dashed border-slate-800 bg-slate-900/25 text-center px-6">
+              <p className="text-sm font-semibold text-slate-200">No matches in the loaded items</p>
+              <button
+                type="button"
+                onClick={() => void fetchNextPage()}
+                disabled={isFetchingNextPage}
+                className="mt-3 rounded-xl border border-slate-700 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                {isFetchingNextPage ? 'Loading...' : 'Load more items'}
+              </button>
+            </div>
           ) : items.length === 0 ? (
             <div className="flex flex-col items-center justify-center h-72 rounded-2xl border border-dashed border-slate-800 bg-slate-900/25 text-center px-6">
               <div className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mb-4">
@@ -920,7 +1246,10 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                     <div className="min-w-0">
                       <p className="text-xs font-semibold text-slate-100 truncate">{item.name}</p>
                       <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
-                        {item.folder ? 'Folder' : formatBytes(item.sizeBytes)}
+                        {item.folder ? `Folder · ${formatBytes(item.sizeBytes)}` : formatBytes(item.sizeBytes)}
+                      </p>
+                      <p className="text-[10px] text-slate-500 mt-0.5">
+                        Modified {new Date(item.updatedAt).toLocaleDateString()}
                       </p>
                     </div>
                   </div>
@@ -937,7 +1266,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                         type="button"
                         onClick={toggleSelectAll}
                         className="text-slate-500 hover:text-sky-400 transition"
-                        aria-label="Select all items"
+                        aria-label="Select all loaded items"
                       >
                         {allSelected ? (
                           <CheckSquare className="h-4 w-4 text-sky-400" />
@@ -1004,7 +1333,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                           </div>
                         </td>
                         <td className="px-3 py-2.5 text-xs text-slate-400 hidden sm:table-cell tabular-nums">
-                          {item.folder ? '—' : formatBytes(item.sizeBytes)}
+                          {formatBytes(item.sizeBytes)}
                         </td>
                         <td className="px-3 py-2.5 text-xs text-slate-400 hidden md:table-cell tabular-nums">
                           {new Date(item.updatedAt).toLocaleDateString()}
@@ -1086,6 +1415,21 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
               </table>
             </div>
           )}
+          {hasNextPage && items.length > 0 && (
+            <div className="flex flex-col items-center gap-2 py-6">
+              <p className="text-xs text-slate-500">
+                Loaded {rawItems.length} of {totalCount} items
+              </p>
+              <button
+                type="button"
+                onClick={() => void fetchNextPage()}
+                disabled={isFetchingNextPage}
+                className="rounded-xl border border-slate-700 bg-slate-900 px-4 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 disabled:opacity-50"
+              >
+                {isFetchingNextPage ? 'Loading...' : `Load next ${DRIVE_PAGE_SIZE}`}
+              </button>
+            </div>
+          )}
         </div>
 
         {/* File Details Drawer */}
@@ -1112,7 +1456,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
             </p>
 
             <div className="mt-5 space-y-3 border-t border-slate-800/80 pt-4 text-xs">
-              <DetailRow label="Size" value={detailItem.folder ? '—' : formatBytes(detailItem.sizeBytes)} />
+              <DetailRow label="Size" value={formatBytes(detailItem.sizeBytes)} />
               <DetailRow label="Created" value={new Date(detailItem.createdAt).toLocaleString()} />
               <DetailRow label="Modified" value={new Date(detailItem.updatedAt).toLocaleString()} />
               <DetailRow label="Status" value={detailItem.trashed ? 'In Trash' : 'Active'} />
@@ -1188,7 +1532,7 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
                 {getFileIcon(detailItem, true)}
               </div>
               <div className="space-y-2.5 text-xs">
-                <DetailRow label="Size" value={detailItem.folder ? '—' : formatBytes(detailItem.sizeBytes)} />
+                <DetailRow label="Size" value={formatBytes(detailItem.sizeBytes)} />
                 <DetailRow label="Created" value={new Date(detailItem.createdAt).toLocaleString()} />
                 <DetailRow label="Modified" value={new Date(detailItem.updatedAt).toLocaleString()} />
                 <DetailRow label="Status" value={detailItem.trashed ? 'In Trash' : 'Active'} />
@@ -1249,6 +1593,51 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
           )}
         </Modal>
       </div>
+
+      {/* New Folder Modal */}
+      <Modal
+        open={duplicatePrompt !== null}
+        onClose={() => resolveDuplicateChoice('cancel')}
+        title="Duplicate file name"
+        subtitle={duplicatePrompt?.destination}
+      >
+        {duplicatePrompt && (
+          <div className="space-y-4">
+            <p className="text-sm text-slate-200">
+              <span className="font-semibold break-all">{duplicatePrompt.name}</span>
+              {duplicatePrompt.inSelection
+                ? ' is selected more than once for this folder.'
+                : ` already exists${duplicatePrompt.count > 1 ? ` (${duplicatePrompt.count} copies)` : ''}.`}
+            </p>
+            <p className="text-xs text-slate-400">
+              Replace uploads the new file first, then moves the existing version to Trash.
+            </p>
+            <div className="flex flex-col-reverse sm:flex-row sm:justify-end gap-2">
+              <button
+                type="button"
+                onClick={() => resolveDuplicateChoice('cancel')}
+                className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              >
+                Cancel upload
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveDuplicateChoice('skip')}
+                className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+              >
+                Skip this file
+              </button>
+              <button
+                type="button"
+                onClick={() => resolveDuplicateChoice('replace')}
+                className="rounded-xl bg-sky-500 hover:bg-sky-400 px-4 py-2 text-xs font-semibold text-white"
+              >
+                Replace
+              </button>
+            </div>
+          </div>
+        )}
+      </Modal>
 
       {/* New Folder Modal */}
       <Modal
@@ -1362,24 +1751,39 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
           <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70 divide-y divide-slate-800/60">
             {moveFoldersLoading ? (
               <p className="p-4 text-xs text-slate-500">Loading folders...</p>
-            ) : availableMoveFolders.length === 0 ? (
+            ) : moveFolderItems.length === 0 && !moveFoldersHasMore ? (
               <p className="p-4 text-xs text-slate-500">No subfolders here. You can move directly into this folder.</p>
             ) : (
-              availableMoveFolders.map((folder) => (
-                <button
-                  key={folder.id}
-                  type="button"
-                  onClick={() => {
-                    setMoveBrowseId(folder.id);
-                    setMoveCrumbs((prev) => [...prev, { id: folder.id, name: folder.name }]);
-                  }}
-                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/60 transition"
-                >
-                  <Folder className="h-4 w-4 text-sky-400 shrink-0" />
-                  <span className="truncate flex-1">{folder.name}</span>
-                  <ChevronRight className="h-3.5 w-3.5 text-slate-600" />
-                </button>
-              ))
+              <>
+                {availableMoveFolders.length === 0 && (
+                  <p className="p-4 text-xs text-slate-500">No eligible folders on this page.</p>
+                )}
+                {availableMoveFolders.map((folder) => (
+                  <button
+                    key={folder.id}
+                    type="button"
+                    onClick={() => {
+                      setMoveBrowseId(folder.id);
+                      setMoveCrumbs((prev) => [...prev, { id: folder.id, name: folder.name }]);
+                    }}
+                    className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/60 transition"
+                  >
+                    <Folder className="h-4 w-4 text-sky-400 shrink-0" />
+                    <span className="truncate flex-1">{folder.name}</span>
+                    <ChevronRight className="h-3.5 w-3.5 text-slate-600" />
+                  </button>
+                ))}
+                {moveFoldersHasMore && (
+                  <button
+                    type="button"
+                    onClick={() => void fetchNextMoveFolders()}
+                    disabled={moveFoldersFetchingNextPage}
+                    className="w-full px-3.5 py-2.5 text-left text-xs text-sky-300 hover:bg-slate-800/60 disabled:opacity-50"
+                  >
+                    {moveFoldersFetchingNextPage ? 'Loading...' : 'Load more folders'}
+                  </button>
+                )}
+              </>
             )}
           </div>
 
