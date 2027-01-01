@@ -87,16 +87,24 @@ function getSavedUploadSessions(): Record<string, string> {
 }
 
 function saveUploadSessionId(fingerprint: string, sessionId: string): void {
-  const map = getSavedUploadSessions();
-  map[fingerprint] = sessionId;
-  localStorage.setItem(UPLOAD_SESSIONS_KEY, JSON.stringify(map));
+  try {
+    const map = getSavedUploadSessions();
+    map[fingerprint] = sessionId;
+    localStorage.setItem(UPLOAD_SESSIONS_KEY, JSON.stringify(map));
+  } catch {
+    // Ignore storage quota or restricted WebView errors; upload still proceeds without resume cache.
+  }
 }
 
 function removeUploadSessionId(fingerprint: string): void {
-  const map = getSavedUploadSessions();
-  if (fingerprint in map) {
-    delete map[fingerprint];
-    localStorage.setItem(UPLOAD_SESSIONS_KEY, JSON.stringify(map));
+  try {
+    const map = getSavedUploadSessions();
+    if (fingerprint in map) {
+      delete map[fingerprint];
+      localStorage.setItem(UPLOAD_SESSIONS_KEY, JSON.stringify(map));
+    }
+  } catch {
+    // Ignore storage errors in restricted WebViews.
   }
 }
 
@@ -108,10 +116,6 @@ function parseChunkIndexes(raw: string | null | undefined): Set<number> {
     if (Number.isInteger(n) && n >= 0) set.add(n);
   }
   return set;
-}
-
-function sleep(ms: number): Promise<void> {
-  return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
 const FINGERPRINT_WINDOW_BYTES = 64 * 1024; // 64 KiB per sampled window
@@ -172,17 +176,144 @@ async function computeFileContentFingerprint(file: File): Promise<string> {
   return [h1, h2, h3, h4].map((v) => v.toString(16).padStart(8, '0')).join('');
 }
 
-class HttpError extends Error {
+export class HttpError extends Error {
   readonly status: number;
-  constructor(status: number, message: string) {
+  readonly retryAfterSeconds?: number;
+  constructor(status: number, message: string, retryAfterSeconds?: number) {
     super(message);
     this.name = 'HttpError';
     this.status = status;
+    this.retryAfterSeconds = retryAfterSeconds;
   }
 }
 
 function isTerminalSessionStatus(status: number): boolean {
   return status === 404 || status === 410;
+}
+
+function isRetryableUploadError(err: unknown): boolean {
+  if (err instanceof DOMException && err.name === 'AbortError') return false;
+  if (err instanceof HttpError) {
+    return err.status === 429 || err.status === 502 || err.status === 503 || err.status === 504 || err.status === 500;
+  }
+  return true; // Network errors / timeouts
+}
+
+function getRetryDelayMs(err: unknown, attempt: number): number {
+  if (err instanceof HttpError && err.retryAfterSeconds && err.retryAfterSeconds > 0) {
+    return Math.min(30_000, err.retryAfterSeconds * 1000);
+  }
+  const base = 600 * Math.pow(2, attempt);
+  const jitter = Math.floor(Math.random() * 250);
+  return Math.min(15_000, base + jitter);
+}
+
+function sleepAbortable(ms: number, signal?: AbortSignal): Promise<void> {
+  if (signal?.aborted) {
+    return Promise.reject(new DOMException('Upload cancelled', 'AbortError'));
+  }
+  return new Promise((resolve, reject) => {
+    const timer = setTimeout(() => {
+      signal?.removeEventListener('abort', onAbort);
+      resolve();
+    }, ms);
+    const onAbort = () => {
+      clearTimeout(timer);
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+  });
+}
+
+function uploadMultipartWithProgress(
+  form: FormData,
+  onProgress?: (percent: number) => void,
+  signal?: AbortSignal,
+  retryAuth = true
+): Promise<FileItem> {
+  return new Promise<FileItem>((resolve, reject) => {
+    if (signal?.aborted) {
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+      return;
+    }
+    const xhr = new XMLHttpRequest();
+    xhr.open('POST', apiUrl('/api/v1/files/upload'), true);
+    xhr.withCredentials = true;
+    xhr.timeout = 300_000;
+
+    const token = getAccessToken();
+    if (token) {
+      xhr.setRequestHeader('Authorization', `Bearer ${token}`);
+    }
+
+    const onAbort = () => {
+      xhr.abort();
+    };
+    signal?.addEventListener('abort', onAbort, { once: true });
+
+    xhr.upload.onprogress = (ev) => {
+      if (ev.lengthComputable && ev.total > 0) {
+        onProgress?.(Math.min(99, Math.round((ev.loaded / ev.total) * 100)));
+      }
+    };
+
+    xhr.onload = () => {
+      signal?.removeEventListener('abort', onAbort);
+      if (xhr.status === 401 && retryAuth) {
+        void tryRefresh().then((refreshed) => {
+          if (refreshed) {
+            uploadMultipartWithProgress(form, onProgress, signal, false).then(resolve, reject);
+          } else {
+            reject(new HttpError(401, 'Session expired. Please sign in again.'));
+          }
+        });
+        return;
+      }
+
+      if (xhr.status >= 200 && xhr.status < 300) {
+        try {
+          resolve(JSON.parse(xhr.responseText) as FileItem);
+        } catch {
+          reject(new Error('Invalid server response'));
+        }
+        return;
+      }
+
+      let message = `Upload failed (${xhr.status})`;
+      try {
+        const data = JSON.parse(xhr.responseText);
+        if (data?.message) message = data.message;
+      } catch {
+        // ignore non-JSON body
+      }
+      const retryAfterRaw = xhr.getResponseHeader('Retry-After');
+      const retryAfterNum = retryAfterRaw ? Number(retryAfterRaw) : undefined;
+      const retryAfterSeconds = retryAfterNum && Number.isFinite(retryAfterNum) && retryAfterNum > 0
+        ? retryAfterNum
+        : undefined;
+      if (retryAfterSeconds && (xhr.status === 429 || xhr.status === 503)) {
+        message = `${message} (retry in ${retryAfterSeconds}s)`;
+      }
+      reject(new HttpError(xhr.status, message, retryAfterSeconds));
+    };
+
+    xhr.onerror = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Network error during upload'));
+    };
+
+    xhr.ontimeout = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new Error('Upload timed out'));
+    };
+
+    xhr.onabort = () => {
+      signal?.removeEventListener('abort', onAbort);
+      reject(new DOMException('Upload cancelled', 'AbortError'));
+    };
+
+    xhr.send(form);
+  });
 }
 
 export const API_BASE_URL = (import.meta.env.VITE_API_BASE_URL as string | undefined)?.replace(/\/$/, '') ?? '';
@@ -221,26 +352,40 @@ export function setTokens(accessToken: string, refreshToken: string): void {
   if (!isNativeShell()) {
     // Web sessions authenticate via HttpOnly/SameSite cookies set by the server.
     inMemoryAccessToken = null;
-    localStorage.removeItem(TOKEN_KEY);
-    localStorage.removeItem(REFRESH_KEY);
+    try {
+      localStorage.removeItem(TOKEN_KEY);
+      localStorage.removeItem(REFRESH_KEY);
+    } catch {
+      // ignore storage restrictions
+    }
     return;
   }
   inMemoryAccessToken = accessToken;
-  localStorage.setItem(TOKEN_KEY, accessToken);
-  localStorage.setItem(REFRESH_KEY, refreshToken);
+  try {
+    localStorage.setItem(TOKEN_KEY, accessToken);
+    localStorage.setItem(REFRESH_KEY, refreshToken);
+  } catch {
+    // Keep in-memory access token working even if persistent storage is unavailable.
+  }
 }
 
 export function clearTokens(): void {
   authEpoch += 1;
   inFlightRefresh = null;
   inMemoryAccessToken = null;
-  localStorage.removeItem(TOKEN_KEY);
-  localStorage.removeItem(REFRESH_KEY);
+  try {
+    localStorage.removeItem(TOKEN_KEY);
+    localStorage.removeItem(REFRESH_KEY);
+  } catch {
+    // ignore storage restrictions
+  }
 }
 
 export function apiUrl(path: string): string {
   return `${API_BASE_URL}${path}`;
 }
+
+const DEFAULT_REQUEST_TIMEOUT_MS = 30_000;
 
 async function request<T>(path: string, init: RequestInit = {}, retry = true): Promise<T> {
   const token = getAccessToken();
@@ -252,11 +397,35 @@ async function request<T>(path: string, init: RequestInit = {}, retry = true): P
     headers.set('Content-Type', 'application/json');
   }
 
-  const res = await fetch(apiUrl(path), {
-    ...init,
-    headers,
-    credentials: 'include',
-  });
+  // Combine caller's AbortSignal with a safety timeout so hung mobile/desktop connections fail cleanly.
+  const timeoutController = new AbortController();
+  const isChunkOrComplete = path.includes('/uploads/');
+  const timeoutMs = isChunkOrComplete ? 180_000 : DEFAULT_REQUEST_TIMEOUT_MS;
+  const timer = setTimeout(() => timeoutController.abort(), timeoutMs);
+  const callerSignal = init.signal;
+  const onCallerAbort = () => timeoutController.abort();
+  callerSignal?.addEventListener('abort', onCallerAbort, { once: true });
+
+  let res: Response;
+  try {
+    res = await fetch(apiUrl(path), {
+      ...init,
+      headers,
+      credentials: 'include',
+      signal: timeoutController.signal,
+    });
+  } catch (err) {
+    if (callerSignal?.aborted) {
+      throw new DOMException('Request cancelled', 'AbortError');
+    }
+    if (err instanceof DOMException && err.name === 'AbortError') {
+      throw new Error('Request timed out. Please check your connection and retry.');
+    }
+    throw err;
+  } finally {
+    clearTimeout(timer);
+    callerSignal?.removeEventListener('abort', onCallerAbort);
+  }
 
   const pathname = path.split('?')[0];
   const isAuthEndpointWithoutRefresh =
@@ -373,6 +542,23 @@ export const api = {
     }
   },
 
+  async logoutAll(): Promise<void> {
+    try {
+      await request<void>('/api/v1/auth/logout-all', { method: 'POST' }, false);
+    } finally {
+      clearTokens();
+    }
+  },
+
+  async changePassword(currentPassword: string, newPassword: string): Promise<AuthResponse> {
+    const res = await request<AuthResponse>('/api/v1/auth/change-password', {
+      method: 'POST',
+      body: JSON.stringify({ currentPassword, newPassword }),
+    });
+    setTokens(res.accessToken, res.refreshToken);
+    return res;
+  },
+
   me(): Promise<UserProfile> {
     return request<UserProfile>('/api/v1/auth/me');
   },
@@ -396,19 +582,39 @@ export const api = {
   async uploadFile(
     file: File,
     parentId: string | null,
-    onProgress?: (percent: number, status?: string) => void
+    onProgress?: (percent: number, status?: string) => void,
+    signal?: AbortSignal
   ): Promise<FileItem> {
+    if (signal?.aborted) {
+      throw new DOMException('Upload cancelled', 'AbortError');
+    }
+
     if (file.size <= CHUNK_THRESHOLD_BYTES) {
-      const form = new FormData();
-      form.append('file', file);
-      if (parentId) form.append('parentId', parentId);
-      onProgress?.(50, 'Uploading...');
-      const item = await request<FileItem>('/api/v1/files/upload', {
-        method: 'POST',
-        body: form,
-      });
-      onProgress?.(100, 'Done');
-      return item;
+      let lastError: unknown;
+      for (let attempt = 0; attempt <= CHUNK_MAX_RETRIES; attempt++) {
+        const form = new FormData();
+        form.append('file', file);
+        if (parentId) form.append('parentId', parentId);
+        try {
+          onProgress?.(0, attempt === 0 ? 'Uploading...' : `Retrying (${attempt}/${CHUNK_MAX_RETRIES})...`);
+          const item = await uploadMultipartWithProgress(
+            form,
+            (pct) => onProgress?.(pct, 'Uploading...'),
+            signal
+          );
+          onProgress?.(100, 'Completed');
+          return item;
+        } catch (err) {
+          lastError = err;
+          if (!isRetryableUploadError(err) || attempt >= CHUNK_MAX_RETRIES) {
+            throw err;
+          }
+          const delayMs = getRetryDelayMs(err, attempt);
+          onProgress?.(0, `Server busy — retrying in ${Math.ceil(delayMs / 1000)}s...`);
+          await sleepAbortable(delayMs, signal);
+        }
+      }
+      throw lastError instanceof Error ? lastError : new Error(`Failed to upload ${file.name}`);
     }
 
     // Resumable chunked upload with content fingerprint, session reuse, and exponential backoff retries
@@ -421,7 +627,7 @@ export const api = {
     const savedId = getSavedUploadSessions()[fingerprint];
     if (savedId) {
       try {
-        const existing = await request<UploadSessionInfo>(`/api/v1/uploads/${savedId}`);
+        const existing = await request<UploadSessionInfo>(`/api/v1/uploads/${savedId}`, { signal });
         const notExpired = Date.parse(existing.expiresAt) > Date.now();
         if (
           existing.status === 'ACTIVE' &&
@@ -435,13 +641,22 @@ export const api = {
           if (completedChunks.size > 0) {
             onProgress?.(
               Math.round((completedChunks.size / totalChunks) * 100),
-              `Resuming (${completedChunks.size}/${totalChunks} chunks already uploaded)...`
+              `Resuming (${completedChunks.size}/${totalChunks} chunks)...`
             );
           }
+        } else if (existing.status === 'COMPLETED') {
+          const item = await request<FileItem>(`/api/v1/uploads/${savedId}/complete`, {
+            method: 'POST',
+            signal,
+          });
+          removeUploadSessionId(fingerprint);
+          onProgress?.(100, 'Completed');
+          return item;
         } else {
           removeUploadSessionId(fingerprint);
         }
       } catch (err) {
+        if (err instanceof DOMException && err.name === 'AbortError') throw err;
         if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
           removeUploadSessionId(fingerprint);
         }
@@ -449,21 +664,42 @@ export const api = {
     }
 
     if (!sessionId) {
-      const session = await request<UploadSessionInfo>('/api/v1/uploads/init', {
-        method: 'POST',
-        body: JSON.stringify({
-          fileName: file.name,
-          mimeType: file.type || 'application/octet-stream',
-          totalSize: file.size,
-          totalChunks,
-          parentId,
-        }),
-      });
-      sessionId = session.id;
-      saveUploadSessionId(fingerprint, sessionId);
+      let lastInitErr: unknown;
+      for (let attempt = 0; attempt <= CHUNK_MAX_RETRIES; attempt++) {
+        try {
+          const session = await request<UploadSessionInfo>('/api/v1/uploads/init', {
+            method: 'POST',
+            body: JSON.stringify({
+              fileName: file.name,
+              mimeType: file.type || 'application/octet-stream',
+              totalSize: file.size,
+              totalChunks,
+              parentId,
+            }),
+            signal,
+          });
+          sessionId = session.id;
+          saveUploadSessionId(fingerprint, sessionId);
+          break;
+        } catch (err) {
+          lastInitErr = err;
+          if (!isRetryableUploadError(err) || attempt >= CHUNK_MAX_RETRIES) {
+            throw err;
+          }
+          const delayMs = getRetryDelayMs(err, attempt);
+          onProgress?.(0, `Retrying session init in ${Math.ceil(delayMs / 1000)}s...`);
+          await sleepAbortable(delayMs, signal);
+        }
+      }
+      if (!sessionId) {
+        throw lastInitErr instanceof Error ? lastInitErr : new Error('Failed to start upload session');
+      }
     }
 
     for (let i = 0; i < totalChunks; i++) {
+      if (signal?.aborted) {
+        throw new DOMException('Upload cancelled', 'AbortError');
+      }
       if (completedChunks.has(i)) {
         continue;
       }
@@ -479,19 +715,21 @@ export const api = {
             method: 'PUT',
             headers: { 'Content-Type': 'application/octet-stream' },
             body: chunk,
+            signal,
           });
           uploaded = true;
           break;
         } catch (err) {
           lastError = err;
-          if (attempt < CHUNK_MAX_RETRIES) {
-            const backoffMs = 500 * Math.pow(2, attempt);
-            onProgress?.(
-              Math.round((completedChunks.size / totalChunks) * 100),
-              `Retrying chunk ${i + 1}/${totalChunks} in ${backoffMs}ms...`
-            );
-            await sleep(backoffMs);
+          if (!isRetryableUploadError(err) || attempt >= CHUNK_MAX_RETRIES) {
+            throw err;
           }
+          const backoffMs = getRetryDelayMs(err, attempt);
+          onProgress?.(
+            Math.round((completedChunks.size / totalChunks) * 100),
+            `Retrying chunk ${i + 1}/${totalChunks} in ${Math.ceil(backoffMs / 1000)}s...`
+          );
+          await sleepAbortable(backoffMs, signal);
         }
       }
 
@@ -503,32 +741,50 @@ export const api = {
 
       completedChunks.add(i);
       onProgress?.(
-        Math.round((completedChunks.size / totalChunks) * 100),
+        Math.min(98, Math.round((completedChunks.size / totalChunks) * 100)),
         `Uploading (${completedChunks.size}/${totalChunks} chunks)...`
       );
     }
 
-    onProgress?.(100, 'Assembling file...');
-    try {
-      const item = await request<FileItem>(`/api/v1/uploads/${sessionId}/complete`, {
-        method: 'POST',
-      });
-      removeUploadSessionId(fingerprint);
-      return item;
-    } catch (err) {
-      // Only discard the saved session on terminal server errors; keep it on transient
-      // failures (e.g., 503 permit rejection, 429, 500, network) so retries stay idempotent.
-      if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
+    onProgress?.(99, 'Assembling file...');
+    let lastCompleteErr: unknown;
+    for (let attempt = 0; attempt <= CHUNK_MAX_RETRIES; attempt++) {
+      try {
+        const item = await request<FileItem>(`/api/v1/uploads/${sessionId}/complete`, {
+          method: 'POST',
+          signal,
+        });
         removeUploadSessionId(fingerprint);
+        onProgress?.(100, 'Completed');
+        return item;
+      } catch (err) {
+        lastCompleteErr = err;
+        if (err instanceof HttpError && isTerminalSessionStatus(err.status)) {
+          removeUploadSessionId(fingerprint);
+          throw err;
+        }
+        if (!isRetryableUploadError(err) || attempt >= CHUNK_MAX_RETRIES) {
+          throw err;
+        }
+        const delayMs = getRetryDelayMs(err, attempt);
+        onProgress?.(99, `Assembling — retrying in ${Math.ceil(delayMs / 1000)}s...`);
+        await sleepAbortable(delayMs, signal);
       }
-      throw err;
     }
+    throw lastCompleteErr instanceof Error ? lastCompleteErr : new Error('Failed to assemble uploaded file');
   },
 
   renameItem(id: string, name: string): Promise<FileItem> {
     return request<FileItem>(`/api/v1/files/${id}`, {
       method: 'PATCH',
       body: JSON.stringify({ name }),
+    });
+  },
+
+  moveItem(id: string, parentId: string | null): Promise<FileItem> {
+    return request<FileItem>(`/api/v1/files/${id}`, {
+      method: 'PATCH',
+      body: JSON.stringify(parentId ? { parentId } : { moveToRoot: true }),
     });
   },
 
@@ -631,6 +887,13 @@ export const api = {
     return request<UserProfile>(`/api/v1/admin/users/${id}`, {
       method: 'PATCH',
       body: JSON.stringify(payload),
+    });
+  },
+
+  adminResetPassword(id: string, newPassword: string): Promise<void> {
+    return request<void>(`/api/v1/admin/users/${id}/reset-password`, {
+      method: 'POST',
+      body: JSON.stringify({ newPassword }),
     });
   },
 

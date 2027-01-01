@@ -8,6 +8,7 @@ import org.slf4j.LoggerFactory;
 import org.springframework.stereotype.Service;
 
 import javax.imageio.ImageIO;
+import javax.imageio.ImageReadParam;
 import javax.imageio.ImageReader;
 import javax.imageio.stream.ImageInputStream;
 import java.awt.*;
@@ -95,6 +96,7 @@ public class ThumbnailService {
                 return;
             }
 
+            int maxDim = Math.max(128, properties.getThumbnailMaxDimension());
             BufferedImage original = null;
             try (ImageInputStream iis = ImageIO.createImageInputStream(source.toFile())) {
                 if (iis != null) {
@@ -115,7 +117,16 @@ public class ThumbnailService {
                                 failedCount.incrementAndGet();
                                 return;
                             }
-                            original = reader.read(0);
+                            // Subsample large images during decode to dramatically reduce JVM heap spikes
+                            // when multiple photos are uploaded concurrently.
+                            ImageReadParam param = reader.getDefaultReadParam();
+                            int longest = Math.max(sourceW, sourceH);
+                            int targetDecodeBound = maxDim * 2;
+                            if (longest > targetDecodeBound) {
+                                int subsampling = Math.max(1, longest / targetDecodeBound);
+                                param.setSourceSubsampling(subsampling, subsampling, 0, 0);
+                            }
+                            original = reader.read(0, param);
                         } finally {
                             reader.dispose();
                         }
@@ -128,7 +139,6 @@ public class ThumbnailService {
                 return;
             }
 
-            int maxDim = Math.max(128, properties.getThumbnailMaxDimension());
             int w = original.getWidth();
             int h = original.getHeight();
             double scale = Math.min(1.0, (double) maxDim / Math.max(w, h));
@@ -155,6 +165,10 @@ public class ThumbnailService {
             failedCount.incrementAndGet();
             fileItemRepository.updateThumbnail(fileId, null, "FAILED");
             log.debug("Thumbnail generation failed for file {}: {}", fileId, e.getMessage());
+        } catch (OutOfMemoryError oom) {
+            failedCount.incrementAndGet();
+            fileItemRepository.updateThumbnail(fileId, null, "FAILED");
+            log.error("Out of memory while generating thumbnail for file {}; skipping thumbnail", fileId, oom);
         }
     }
 

@@ -1,24 +1,38 @@
-import { useRef, useState, type DragEvent } from 'react';
+import { useMemo, useRef, useState, type DragEvent } from 'react';
 import { useQuery, useQueryClient } from '@tanstack/react-query';
 import {
   AlertCircle,
+  ArrowDown,
+  ArrowUp,
+  CheckSquare,
   ChevronRight,
   Download,
   File as FileIcon,
+  FileArchive,
+  FileAudio,
+  FileText,
   Folder,
+  FolderInput,
   FolderPlus,
   Image as ImageIcon,
+  Info,
   LayoutGrid,
   List,
   Pencil,
   RefreshCw,
   RotateCcw,
   Search,
+  Square,
   Trash2,
   Upload,
+  UploadCloud,
   Video,
+  X,
 } from 'lucide-react';
 import { api, formatBytes, type FileItem } from '../lib/api';
+import { Modal } from './Modal';
+import { useToast } from './Toast';
+import { useUploadQueue } from './UploadQueue';
 
 interface DriveViewProps {
   trashed?: boolean;
@@ -30,21 +44,83 @@ interface Crumb {
   name: string;
 }
 
+type TypeFilter = 'all' | 'folders' | 'images' | 'videos' | 'documents';
+type SortField = 'name' | 'size' | 'updated';
+
+function getFileIcon(item: FileItem, large = false) {
+  const sizeClass = large ? 'h-8 w-8' : 'h-4 w-4';
+  if (item.folder) return <Folder className={`${sizeClass} text-sky-400 fill-sky-400/20`} />;
+  const mime = item.mimeType ?? '';
+  if (mime.startsWith('image/')) return <ImageIcon className={`${sizeClass} text-emerald-400`} />;
+  if (mime.startsWith('video/')) return <Video className={`${sizeClass} text-violet-400`} />;
+  if (mime.startsWith('audio/')) return <FileAudio className={`${sizeClass} text-pink-400`} />;
+  if (mime === 'application/pdf' || mime.startsWith('text/')) {
+    return <FileText className={`${sizeClass} text-amber-400`} />;
+  }
+  if (mime === 'application/zip' || item.name.toLowerCase().endsWith('.zip')) {
+    return <FileArchive className={`${sizeClass} text-orange-400`} />;
+  }
+  return <FileIcon className={`${sizeClass} text-slate-400`} />;
+}
+
+function getFileBadgeBg(item: FileItem): string {
+  if (item.folder) return 'bg-sky-500/10 border-sky-500/20';
+  const mime = item.mimeType ?? '';
+  if (mime.startsWith('image/')) return 'bg-emerald-500/10 border-emerald-500/20';
+  if (mime.startsWith('video/')) return 'bg-violet-500/10 border-violet-500/20';
+  if (mime.startsWith('audio/')) return 'bg-pink-500/10 border-pink-500/20';
+  if (mime === 'application/pdf' || mime.startsWith('text/')) {
+    return 'bg-amber-500/10 border-amber-500/20';
+  }
+  return 'bg-slate-800/80 border-slate-700/60';
+}
+
+function matchesFilter(item: FileItem, filter: TypeFilter): boolean {
+  if (filter === 'all') return true;
+  if (filter === 'folders') return item.folder;
+  if (item.folder) return false;
+  const mime = item.mimeType ?? '';
+  if (filter === 'images') return mime.startsWith('image/');
+  if (filter === 'videos') return mime.startsWith('video/');
+  if (filter === 'documents') {
+    return mime === 'application/pdf' || mime.startsWith('text/') || mime === 'application/json';
+  }
+  return true;
+}
+
 export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps) {
   const queryClient = useQueryClient();
+  const { notify } = useToast();
+  const { enqueueFiles } = useUploadQueue();
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const dragDepthRef = useRef(0);
 
   const [breadcrumbs, setBreadcrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
   const [search, setSearch] = useState('');
+  const [typeFilter, setTypeFilter] = useState<TypeFilter>('all');
+  const [sortField, setSortField] = useState<SortField>('name');
+  const [sortDir, setSortDir] = useState<'asc' | 'desc'>('asc');
   const [layout, setLayout] = useState<'grid' | 'list'>('list');
-  const [uploadProgress, setUploadProgress] = useState<{ name: string; pct: number; status?: string } | null>(null);
   const [dragActive, setDragActive] = useState(false);
-  const [bannerError, setBannerError] = useState('');
+
+  const [selectedIds, setSelectedIds] = useState<Set<string>>(new Set());
+  const [detailItem, setDetailItem] = useState<FileItem | null>(null);
+
+  // Modals
+  const [newFolderOpen, setNewFolderOpen] = useState(false);
+  const [newFolderName, setNewFolderName] = useState('');
+  const [renameTarget, setRenameTarget] = useState<FileItem | null>(null);
+  const [renameValue, setRenameValue] = useState('');
+  const [moveTargets, setMoveTargets] = useState<FileItem[]>([]);
+  const [moveBrowseId, setMoveBrowseId] = useState<string | null>(null);
+  const [moveCrumbs, setMoveCrumbs] = useState<Crumb[]>([{ id: null, name: 'My Drive' }]);
+  const [deleteTargets, setDeleteTargets] = useState<FileItem[]>([]);
+  const [actionBusy, setActionBusy] = useState(false);
 
   const currentParentId = trashed ? null : breadcrumbs[breadcrumbs.length - 1].id;
 
   const {
-    data: items = [],
+    data: rawItems = [],
     isLoading,
     isError,
     error,
@@ -54,406 +130,1094 @@ export function DriveView({ trashed = false, onUserStatsChange }: DriveViewProps
     queryFn: () => api.listFiles(currentParentId, trashed, search),
   });
 
+  const { data: moveFolderItems = [], isLoading: moveFoldersLoading } = useQuery({
+    queryKey: ['move-folders', moveBrowseId],
+    queryFn: () => api.listFiles(moveBrowseId, false, ''),
+    enabled: moveTargets.length > 0,
+  });
+
+  const items = useMemo(() => {
+    const filtered = rawItems.filter((item) => matchesFilter(item, typeFilter));
+    const sorted = [...filtered].sort((a, b) => {
+      if (a.folder !== b.folder) return a.folder ? -1 : 1;
+      let cmp = 0;
+      if (sortField === 'name') {
+        cmp = a.name.localeCompare(b.name, undefined, { sensitivity: 'base' });
+      } else if (sortField === 'size') {
+        cmp = a.sizeBytes - b.sizeBytes;
+      } else {
+        cmp = Date.parse(a.updatedAt) - Date.parse(b.updatedAt);
+      }
+      return sortDir === 'asc' ? cmp : -cmp;
+    });
+    return sorted;
+  }, [rawItems, typeFilter, sortField, sortDir]);
+
+  const totalSize = useMemo(
+    () => items.reduce((sum, item) => sum + (item.folder ? 0 : item.sizeBytes), 0),
+    [items]
+  );
+
+  const allSelected = items.length > 0 && items.every((i) => selectedIds.has(i.id));
+  const selectedItems = useMemo(
+    () => items.filter((i) => selectedIds.has(i.id)),
+    [items, selectedIds]
+  );
+
   function refresh() {
-    queryClient.invalidateQueries({ queryKey: ['files'] });
-    queryClient.invalidateQueries({ queryKey: ['photos'] });
+    void queryClient.invalidateQueries({ queryKey: ['files'] });
+    void queryClient.invalidateQueries({ queryKey: ['photos'] });
+    void queryClient.invalidateQueries({ queryKey: ['move-folders'] });
     onUserStatsChange();
   }
 
-  async function handleFiles(fileList: FileList | null) {
-    if (!fileList || fileList.length === 0) return;
-    setBannerError('');
-    for (const file of Array.from(fileList)) {
-      try {
-        setUploadProgress({ name: file.name, pct: 0, status: 'Preparing...' });
-        await api.uploadFile(file, currentParentId, (pct, status) => {
-          setUploadProgress({ name: file.name, pct, status });
-        });
-      } catch (err) {
-        setBannerError(err instanceof Error ? err.message : `Failed to upload ${file.name}`);
-      }
-    }
-    setUploadProgress(null);
-    refresh();
+  function navigateToFolder(folder: FileItem) {
+    if (!folder.folder || trashed) return;
+    setSearch('');
+    setSelectedIds(new Set());
+    setDetailItem(null);
+    setBreadcrumbs((prev) => [...prev, { id: folder.id, name: folder.name }]);
   }
 
-  async function handleCreateFolder() {
-    const name = window.prompt('New folder name:');
-    if (!name?.trim()) return;
-    setBannerError('');
-    try {
-      await api.createFolder(name.trim(), currentParentId);
-      refresh();
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Could not create folder');
+  function toggleSelect(id: string) {
+    setSelectedIds((prev) => {
+      const next = new Set(prev);
+      if (next.has(id)) next.delete(id);
+      else next.add(id);
+      return next;
+    });
+  }
+
+  function toggleSelectAll() {
+    if (allSelected) {
+      setSelectedIds(new Set());
+    } else {
+      setSelectedIds(new Set(items.map((i) => i.id)));
     }
   }
 
-  async function handleRename(item: FileItem) {
-    const name = window.prompt('Rename item:', item.name);
-    if (!name?.trim() || name.trim() === item.name) return;
-    setBannerError('');
-    try {
-      await api.renameItem(item.id, name.trim());
-      refresh();
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Rename failed');
-    }
-  }
-
-  async function handleDelete(item: FileItem, permanent: boolean) {
-    const msg = permanent
-      ? `Permanently delete "${item.name}"? This cannot be undone.`
-      : `Move "${item.name}" to trash?`;
-    if (!window.confirm(msg)) return;
-    setBannerError('');
-    try {
-      await api.deleteItem(item.id, permanent);
-      refresh();
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Delete failed');
-    }
-  }
-
-  async function handleRestore(item: FileItem) {
-    setBannerError('');
-    try {
-      await api.restoreItem(item.id);
-      refresh();
-    } catch (err) {
-      setBannerError(err instanceof Error ? err.message : 'Restore failed');
-    }
+  function handleQueueUpload(files: File[]) {
+    if (files.length === 0 || trashed) return;
+    enqueueFiles(files, currentParentId);
   }
 
   function handleDrop(e: DragEvent) {
     e.preventDefault();
+    dragDepthRef.current = 0;
     setDragActive(false);
     if (trashed) return;
-    void handleFiles(e.dataTransfer.files);
+    const files = Array.from(e.dataTransfer.files);
+    handleQueueUpload(files);
   }
 
-  function renderIcon(item: FileItem) {
-    if (item.folder) return <Folder className="h-5 w-5 text-sky-400" />;
-    if (item.mimeType?.startsWith('image/')) return <ImageIcon className="h-5 w-5 text-emerald-400" />;
-    if (item.mimeType?.startsWith('video/')) return <Video className="h-5 w-5 text-violet-400" />;
-    return <FileIcon className="h-5 w-5 text-slate-400" />;
+  async function submitCreateFolder() {
+    const trimmed = newFolderName.trim();
+    if (!trimmed) return;
+    setActionBusy(true);
+    try {
+      await api.createFolder(trimmed, currentParentId);
+      setNewFolderOpen(false);
+      setNewFolderName('');
+      notify('success', `Folder "${trimmed}" created`);
+      refresh();
+    } catch (err) {
+      notify('error', 'Could not create folder', err instanceof Error ? err.message : undefined);
+    } finally {
+      setActionBusy(false);
+    }
   }
+
+  async function submitRename() {
+    if (!renameTarget) return;
+    const trimmed = renameValue.trim();
+    if (!trimmed || trimmed === renameTarget.name) {
+      setRenameTarget(null);
+      return;
+    }
+    setActionBusy(true);
+    try {
+      const updated = await api.renameItem(renameTarget.id, trimmed);
+      setRenameTarget(null);
+      if (detailItem?.id === updated.id) setDetailItem(updated);
+      notify('success', `Renamed to "${updated.name}"`);
+      refresh();
+    } catch (err) {
+      notify('error', 'Rename failed', err instanceof Error ? err.message : undefined);
+    } finally {
+      setActionBusy(false);
+    }
+  }
+
+  function openMoveModal(targets: FileItem[]) {
+    setMoveTargets(targets);
+    setMoveBrowseId(null);
+    setMoveCrumbs([{ id: null, name: 'My Drive' }]);
+  }
+
+  async function submitMove() {
+    if (moveTargets.length === 0) return;
+    setActionBusy(true);
+    let succeeded = 0;
+    let failed = 0;
+    for (const target of moveTargets) {
+      try {
+        await api.moveItem(target.id, moveBrowseId);
+        succeeded++;
+      } catch (err) {
+        failed++;
+        notify('error', `Failed to move "${target.name}"`, err instanceof Error ? err.message : undefined);
+      }
+    }
+    setActionBusy(false);
+    setMoveTargets([]);
+    setSelectedIds(new Set());
+    if (detailItem && moveTargets.some((t) => t.id === detailItem.id)) {
+      setDetailItem(null);
+    }
+    if (succeeded > 0) {
+      const destName = moveCrumbs[moveCrumbs.length - 1].name;
+      notify('success', `Moved ${succeeded} item${succeeded === 1 ? '' : 's'} to ${destName}`);
+      refresh();
+    } else if (failed === 0) {
+      refresh();
+    }
+  }
+
+  async function submitDelete() {
+    if (deleteTargets.length === 0) return;
+    setActionBusy(true);
+    let succeeded = 0;
+    for (const target of deleteTargets) {
+      try {
+        await api.deleteItem(target.id, trashed);
+        succeeded++;
+        if (detailItem?.id === target.id) setDetailItem(null);
+      } catch (err) {
+        notify('error', `Failed to delete "${target.name}"`, err instanceof Error ? err.message : undefined);
+      }
+    }
+    setActionBusy(false);
+    setDeleteTargets([]);
+    setSelectedIds(new Set());
+    if (succeeded > 0) {
+      notify(
+        'success',
+        trashed
+          ? `Permanently deleted ${succeeded} item${succeeded === 1 ? '' : 's'}`
+          : `Moved ${succeeded} item${succeeded === 1 ? '' : 's'} to Trash`
+      );
+      refresh();
+    }
+  }
+
+  async function handleRestore(targets: FileItem[]) {
+    let succeeded = 0;
+    for (const item of targets) {
+      try {
+        await api.restoreItem(item.id);
+        succeeded++;
+        if (detailItem?.id === item.id) setDetailItem(null);
+      } catch (err) {
+        notify('error', `Cannot restore "${item.name}"`, err instanceof Error ? err.message : undefined);
+      }
+    }
+    setSelectedIds(new Set());
+    if (succeeded > 0) {
+      notify('success', `Restored ${succeeded} item${succeeded === 1 ? '' : 's'}`);
+      refresh();
+    }
+  }
+
+  function handleDownload(item: FileItem) {
+    void api.triggerDownload(item.id, item.name).catch((err) => {
+      notify('error', `Download failed: ${item.name}`, err instanceof Error ? err.message : undefined);
+    });
+  }
+
+  const moveTargetIds = useMemo(() => new Set(moveTargets.map((t) => t.id)), [moveTargets]);
+  const availableMoveFolders = useMemo(
+    () => moveFolderItems.filter((f) => f.folder && !moveTargetIds.has(f.id)),
+    [moveFolderItems, moveTargetIds]
+  );
 
   return (
     <div
-      className={`flex flex-col h-full ${dragActive ? 'ring-2 ring-inset ring-sky-500 bg-sky-500/5' : ''}`}
-      onDragOver={(e) => {
+      className="relative flex flex-col h-full min-w-0"
+      onDragEnter={(e) => {
         if (!trashed) {
           e.preventDefault();
+          dragDepthRef.current += 1;
           setDragActive(true);
         }
       }}
-      onDragLeave={() => setDragActive(false)}
+      onDragOver={(e) => {
+        if (!trashed) {
+          e.preventDefault();
+        }
+      }}
+      onDragLeave={(e) => {
+        if (!trashed) {
+          e.preventDefault();
+          dragDepthRef.current = Math.max(0, dragDepthRef.current - 1);
+          if (dragDepthRef.current === 0) setDragActive(false);
+        }
+      }}
       onDrop={handleDrop}
     >
-      {/* Top toolbar */}
-      <div className="flex flex-wrap items-center justify-between gap-3 border-b border-slate-800 px-6 py-4">
-        <div className="flex items-center gap-1.5 text-sm">
-          {trashed ? (
-            <span className="font-semibold text-white">Trash</span>
-          ) : (
-            breadcrumbs.map((crumb, idx) => (
-              <div key={crumb.id ?? 'root'} className="flex items-center gap-1.5">
-                {idx > 0 && <ChevronRight className="h-4 w-4 text-slate-600" />}
-                <button
-                  type="button"
-                  onClick={() => setBreadcrumbs(breadcrumbs.slice(0, idx + 1))}
-                  className={`hover:text-white transition ${
-                    idx === breadcrumbs.length - 1 ? 'font-semibold text-white' : 'text-slate-400'
-                  }`}
-                >
-                  {crumb.name}
-                </button>
+      {/* Drag & drop overlay */}
+      {dragActive && !trashed && (
+        <div className="pointer-events-none fixed inset-0 z-50 flex items-center justify-center bg-slate-950/75 backdrop-blur-sm">
+          <div className="rounded-3xl border-2 border-dashed border-sky-400 bg-sky-500/10 px-12 py-10 text-center shadow-2xl">
+            <UploadCloud className="mx-auto h-12 w-12 text-sky-400 mb-3" />
+            <p className="text-lg font-semibold text-white">Drop files to upload</p>
+            <p className="mt-1 text-xs text-sky-200/80">
+              Files are added to your resilient background upload queue.
+            </p>
+          </div>
+        </div>
+      )}
+
+      {/* Top Header Bar */}
+      <div className="shrink-0 border-b border-slate-800/80 bg-[#0b0f18]/80 backdrop-blur px-4 sm:px-6 py-3.5 space-y-3">
+        <div className="flex flex-wrap items-center justify-between gap-3">
+          {/* Breadcrumbs */}
+          <div className="flex items-center gap-1 min-w-0 flex-wrap">
+            {trashed ? (
+              <div className="flex items-center gap-2">
+                <Trash2 className="h-4 w-4 text-rose-400" />
+                <h2 className="text-base font-semibold text-white">Trash</h2>
               </div>
-            ))
-          )}
-        </div>
-
-        <div className="flex items-center gap-2">
-          {!trashed && (
-            <div className="relative">
-              <Search className="h-4 w-4 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
-              <input
-                type="text"
-                value={search}
-                onChange={(e) => setSearch(e.target.value)}
-                placeholder="Search files..."
-                className="w-44 sm:w-56 rounded-lg border border-slate-800 bg-slate-900 pl-9 pr-3 py-1.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:outline-none"
-              />
-            </div>
-          )}
-
-          <button
-            type="button"
-            onClick={() => setLayout(layout === 'list' ? 'grid' : 'list')}
-            className="rounded-lg border border-slate-800 bg-slate-900 p-2 text-slate-400 hover:text-white"
-            title="Toggle layout"
-          >
-            {layout === 'list' ? <LayoutGrid className="h-4 w-4" /> : <List className="h-4 w-4" />}
-          </button>
-
-          {!trashed && (
-            <>
-              <button
-                type="button"
-                onClick={handleCreateFolder}
-                className="flex items-center gap-1.5 rounded-lg border border-slate-700 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-sm text-slate-200 transition"
-              >
-                <FolderPlus className="h-4 w-4" />
-                <span className="hidden sm:inline">New Folder</span>
-              </button>
-
-              <button
-                type="button"
-                onClick={() => fileInputRef.current?.click()}
-                className="flex items-center gap-1.5 rounded-lg bg-sky-500 hover:bg-sky-400 px-3 py-1.5 text-sm font-semibold text-slate-950 transition"
-              >
-                <Upload className="h-4 w-4" />
-                <span>Upload</span>
-              </button>
-              <input
-                ref={fileInputRef}
-                type="file"
-                multiple
-                className="hidden"
-                onChange={(e) => {
-                  void handleFiles(e.target.files);
-                  e.target.value = '';
-                }}
-              />
-            </>
-          )}
-        </div>
-      </div>
-
-      {uploadProgress && (
-        <div className="mx-6 mt-4 rounded-lg border border-sky-500/30 bg-sky-500/10 px-4 py-2.5 text-xs text-sky-200">
-          <div className="flex justify-between mb-1">
-            <span>
-              {uploadProgress.status ? `${uploadProgress.status} ` : 'Uploading '}
-              {uploadProgress.name}
+            ) : (
+              breadcrumbs.map((crumb, idx) => (
+                <div key={crumb.id ?? 'root'} className="flex items-center gap-1">
+                  {idx > 0 && <ChevronRight className="h-3.5 w-3.5 text-slate-600 shrink-0" />}
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setBreadcrumbs(breadcrumbs.slice(0, idx + 1));
+                      setSelectedIds(new Set());
+                      setDetailItem(null);
+                    }}
+                    className={`rounded-md px-1.5 py-0.5 text-sm transition truncate max-w-[180px] ${
+                      idx === breadcrumbs.length - 1
+                        ? 'font-semibold text-white'
+                        : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200'
+                    }`}
+                  >
+                    {crumb.name}
+                  </button>
+                </div>
+              ))
+            )}
+            <span className="ml-2 hidden sm:inline text-xs text-slate-500 tabular-nums">
+              {items.length} item{items.length === 1 ? '' : 's'}
+              {totalSize > 0 ? ` · ${formatBytes(totalSize)}` : ''}
             </span>
-            <span>{uploadProgress.pct}%</span>
           </div>
-          <div className="h-1.5 w-full rounded-full bg-slate-800 overflow-hidden">
-            <div className="h-full bg-sky-400 transition-all" style={{ width: `${uploadProgress.pct}%` }} />
-          </div>
-        </div>
-      )}
 
-      {bannerError && (
-        <div className="mx-6 mt-4 rounded-lg border border-rose-500/40 bg-rose-500/10 px-4 py-2 text-xs text-rose-300">
-          {bannerError}
-        </div>
-      )}
+          {/* Primary Actions */}
+          <div className="flex items-center gap-2">
+            {!trashed && (
+              <div className="relative">
+                <Search className="h-3.5 w-3.5 text-slate-500 absolute left-3 top-1/2 -translate-y-1/2" />
+                <input
+                  type="text"
+                  value={search}
+                  onChange={(e) => setSearch(e.target.value)}
+                  placeholder="Search files..."
+                  className="w-40 sm:w-56 rounded-xl border border-slate-800 bg-slate-900/90 pl-8 pr-7 py-1.5 text-xs text-white placeholder:text-slate-500 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none transition"
+                />
+                {search && (
+                  <button
+                    type="button"
+                    onClick={() => setSearch('')}
+                    className="absolute right-2 top-1/2 -translate-y-1/2 text-slate-500 hover:text-white"
+                    aria-label="Clear search"
+                  >
+                    <X className="h-3.5 w-3.5" />
+                  </button>
+                )}
+              </div>
+            )}
 
-      {/* Content */}
-      <div className="flex-1 overflow-y-auto p-6">
-        {isLoading ? (
-          <div className="text-sm text-slate-500">Loading files...</div>
-        ) : isError ? (
-          <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-rose-500/30 bg-rose-500/5 text-center px-6">
-            <AlertCircle className="h-10 w-10 text-rose-400 mb-3" />
-            <p className="text-sm font-medium text-rose-200">
-              {trashed ? 'Failed to load trash' : 'Failed to load files'}
-            </p>
-            <p className="text-xs text-rose-300/80 mt-1">
-              {error instanceof Error ? error.message : 'An unexpected error occurred.'}
-            </p>
             <button
               type="button"
               onClick={() => void refetch()}
-              className="mt-4 inline-flex items-center gap-1.5 rounded-lg border border-rose-400/40 bg-rose-500/10 px-3.5 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-500/20"
+              className="rounded-xl border border-slate-800 bg-slate-900/90 p-2 text-slate-400 hover:border-slate-700 hover:text-white transition"
+              title="Refresh"
             >
               <RefreshCw className="h-3.5 w-3.5" />
-              Retry
             </button>
-          </div>
-        ) : items.length === 0 ? (
-          <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-dashed border-slate-800 text-center">
-            <Folder className="h-10 w-10 text-slate-700 mb-3" />
-            <p className="text-sm font-medium text-slate-300">
-              {trashed ? 'Trash is empty' : 'No files here yet'}
-            </p>
+
+            <button
+              type="button"
+              onClick={() => setLayout(layout === 'list' ? 'grid' : 'list')}
+              className="rounded-xl border border-slate-800 bg-slate-900/90 p-2 text-slate-400 hover:border-slate-700 hover:text-white transition"
+              title="Toggle view layout"
+            >
+              {layout === 'list' ? <LayoutGrid className="h-3.5 w-3.5" /> : <List className="h-3.5 w-3.5" />}
+            </button>
+
             {!trashed && (
-              <p className="text-xs text-slate-500 mt-1">
-                Drag and drop files here or click Upload to store them on your home server.
-              </p>
+              <>
+                <button
+                  type="button"
+                  onClick={() => {
+                    setNewFolderName('');
+                    setNewFolderOpen(true);
+                  }}
+                  className="inline-flex items-center gap-1.5 rounded-xl border border-slate-700/80 bg-slate-900 hover:bg-slate-800 px-3 py-1.5 text-xs font-medium text-slate-200 transition"
+                >
+                  <FolderPlus className="h-3.5 w-3.5" />
+                  <span className="hidden sm:inline">New folder</span>
+                </button>
+
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="inline-flex items-center gap-1.5 rounded-xl bg-gradient-to-r from-sky-500 to-blue-500 hover:from-sky-400 hover:to-blue-400 px-3.5 py-1.5 text-xs font-semibold text-white shadow-lg shadow-sky-500/20 transition"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  <span>Upload</span>
+                </button>
+                <input
+                  ref={fileInputRef}
+                  type="file"
+                  multiple
+                  className="hidden"
+                  onChange={(e) => {
+                    // Snapshot FileList synchronously before clearing the input value.
+                    const picked = Array.from(e.target.files ?? []);
+                    e.target.value = '';
+                    handleQueueUpload(picked);
+                  }}
+                />
+              </>
             )}
           </div>
-        ) : layout === 'grid' ? (
-          <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 lg:grid-cols-5 gap-4">
-            {items.map((item) => (
-              <div
-                key={item.id}
-                onDoubleClick={() => {
-                  if (item.folder && !trashed) {
-                    setSearch('');
-                    setBreadcrumbs([...breadcrumbs, { id: item.id, name: item.name }]);
-                  }
-                }}
-                className="group rounded-xl border border-slate-800 bg-slate-900/60 hover:border-slate-700 p-4 flex flex-col gap-3 transition cursor-pointer"
+        </div>
+
+        {/* Filter pills + sort */}
+        <div className="flex flex-wrap items-center justify-between gap-2">
+          <div className="flex items-center gap-1.5 overflow-x-auto">
+            {(['all', 'folders', 'images', 'videos', 'documents'] as TypeFilter[]).map((f) => (
+              <button
+                key={f}
+                type="button"
+                onClick={() => setTypeFilter(f)}
+                className={`rounded-lg px-2.5 py-1 text-[11px] font-medium capitalize transition shrink-0 ${
+                  typeFilter === f
+                    ? 'bg-sky-500/15 text-sky-300 border border-sky-500/30'
+                    : 'text-slate-400 hover:bg-slate-800/60 hover:text-slate-200 border border-transparent'
+                }`}
               >
-                <div className="flex items-start justify-between">
-                  {renderIcon(item)}
-                  <div className="flex items-center gap-1 opacity-0 group-hover:opacity-100 transition">
-                    {!item.folder && !trashed && (
+                {f}
+              </button>
+            ))}
+          </div>
+
+          <div className="flex items-center gap-1.5">
+            <select
+              value={sortField}
+              onChange={(e) => setSortField(e.target.value as SortField)}
+              aria-label="Sort files by"
+              className="rounded-lg border border-slate-800 bg-slate-900 px-2 py-1 text-[11px] text-slate-300 focus:border-sky-500 focus:outline-none"
+            >
+              <option value="name">Sort: Name</option>
+              <option value="size">Sort: Size</option>
+              <option value="updated">Sort: Modified</option>
+            </select>
+            <button
+              type="button"
+              onClick={() => setSortDir((d) => (d === 'asc' ? 'desc' : 'asc'))}
+              className="rounded-lg border border-slate-800 bg-slate-900 p-1 text-slate-400 hover:text-white transition"
+              title={sortDir === 'asc' ? 'Ascending' : 'Descending'}
+            >
+              {sortDir === 'asc' ? <ArrowUp className="h-3.5 w-3.5" /> : <ArrowDown className="h-3.5 w-3.5" />}
+            </button>
+          </div>
+        </div>
+      </div>
+
+      {/* Bulk Selection Toolbar */}
+      {selectedItems.length > 0 && (
+        <div className="shrink-0 flex flex-wrap items-center justify-between gap-2 px-4 sm:px-6 py-2.5 border-b border-sky-500/25 bg-sky-500/10">
+          <div className="flex items-center gap-2 text-xs font-medium text-sky-200">
+            <span>{selectedItems.length} selected</span>
+            <button
+              type="button"
+              onClick={() => setSelectedIds(new Set())}
+              className="text-sky-300/80 hover:text-white underline"
+            >
+              Clear
+            </button>
+          </div>
+          <div className="flex items-center gap-1.5">
+            {trashed ? (
+              <button
+                type="button"
+                onClick={() => void handleRestore(selectedItems)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-emerald-500/15 border border-emerald-500/30 px-2.5 py-1 text-xs font-medium text-emerald-200 hover:bg-emerald-500/25 transition"
+              >
+                <RotateCcw className="h-3.5 w-3.5" />
+                Restore
+              </button>
+            ) : (
+              <button
+                type="button"
+                onClick={() => openMoveModal(selectedItems)}
+                className="inline-flex items-center gap-1.5 rounded-lg bg-slate-800 border border-slate-700 px-2.5 py-1 text-xs font-medium text-slate-200 hover:bg-slate-700 transition"
+              >
+                <FolderInput className="h-3.5 w-3.5" />
+                Move
+              </button>
+            )}
+            <button
+              type="button"
+              onClick={() => setDeleteTargets(selectedItems)}
+              className="inline-flex items-center gap-1.5 rounded-lg bg-rose-500/15 border border-rose-500/30 px-2.5 py-1 text-xs font-medium text-rose-200 hover:bg-rose-500/25 transition"
+            >
+              <Trash2 className="h-3.5 w-3.5" />
+              {trashed ? 'Delete permanently' : 'Trash'}
+            </button>
+          </div>
+        </div>
+      )}
+
+      {/* Body + Details Drawer */}
+      <div className="flex-1 min-h-0 flex overflow-hidden">
+        <div className="flex-1 overflow-y-auto p-4 sm:p-6">
+          {isLoading ? (
+            <div className="space-y-2">
+              {Array.from({ length: 6 }).map((_, i) => (
+                <div key={i} className="h-12 rounded-xl bg-slate-900/70 border border-slate-800/60 animate-pulse" />
+              ))}
+            </div>
+          ) : isError ? (
+            <div className="flex flex-col items-center justify-center h-64 rounded-2xl border border-rose-500/30 bg-rose-500/5 text-center px-6">
+              <AlertCircle className="h-10 w-10 text-rose-400 mb-3" />
+              <p className="text-sm font-semibold text-rose-200">
+                {trashed ? 'Failed to load trash' : 'Failed to load files'}
+              </p>
+              <p className="text-xs text-rose-300/80 mt-1 max-w-sm">
+                {error instanceof Error ? error.message : 'An unexpected error occurred.'}
+              </p>
+              <button
+                type="button"
+                onClick={() => void refetch()}
+                className="mt-4 inline-flex items-center gap-1.5 rounded-xl border border-rose-400/40 bg-rose-500/10 px-4 py-1.5 text-xs font-medium text-rose-100 hover:bg-rose-500/20 transition"
+              >
+                <RefreshCw className="h-3.5 w-3.5" />
+                Retry
+              </button>
+            </div>
+          ) : items.length === 0 ? (
+            <div className="flex flex-col items-center justify-center h-72 rounded-2xl border border-dashed border-slate-800 bg-slate-900/25 text-center px-6">
+              <div className="h-14 w-14 rounded-2xl bg-slate-900 border border-slate-800 flex items-center justify-center mb-4">
+                {trashed ? (
+                  <Trash2 className="h-6 w-6 text-slate-600" />
+                ) : (
+                  <UploadCloud className="h-6 w-6 text-slate-600" />
+                )}
+              </div>
+              <p className="text-sm font-semibold text-slate-200">
+                {trashed
+                  ? 'Trash is empty'
+                  : search || typeFilter !== 'all'
+                    ? 'No matching items'
+                    : 'This folder is empty'}
+              </p>
+              <p className="text-xs text-slate-500 mt-1 max-w-xs">
+                {trashed
+                  ? 'Deleted items stay here until you restore or permanently remove them.'
+                  : search || typeFilter !== 'all'
+                    ? 'Try adjusting your search query or type filter.'
+                    : 'Drag and drop multiple files here or click Upload to add them to your queue.'}
+              </p>
+              {!trashed && !search && typeFilter === 'all' && (
+                <button
+                  type="button"
+                  onClick={() => fileInputRef.current?.click()}
+                  className="mt-4 inline-flex items-center gap-1.5 rounded-xl bg-sky-500/15 border border-sky-500/30 px-4 py-2 text-xs font-semibold text-sky-300 hover:bg-sky-500/25 transition"
+                >
+                  <Upload className="h-3.5 w-3.5" />
+                  Select files
+                </button>
+              )}
+            </div>
+          ) : layout === 'grid' ? (
+            <div className="grid grid-cols-2 sm:grid-cols-3 md:grid-cols-4 xl:grid-cols-5 gap-3.5">
+              {items.map((item) => {
+                const selected = selectedIds.has(item.id);
+                return (
+                  <div
+                    key={item.id}
+                    onDoubleClick={() => navigateToFolder(item)}
+                    className={`group relative rounded-2xl border p-4 flex flex-col gap-3 transition cursor-pointer ${
+                      selected
+                        ? 'border-sky-500/60 bg-sky-500/10'
+                        : 'border-slate-800/80 bg-[#0e131e]/80 hover:border-slate-700 hover:bg-[#131a29]'
+                    }`}
+                  >
+                    <div className="flex items-start justify-between gap-2">
                       <button
                         type="button"
-                        onClick={() => {
-                          void api.triggerDownload(item.id, item.name).catch((err) => {
-                            setBannerError(err instanceof Error ? err.message : 'Download failed');
-                          });
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          toggleSelect(item.id);
                         }}
-                        className="p-1 text-slate-400 hover:text-white"
-                        title="Download"
+                        className="text-slate-500 hover:text-sky-400 transition"
+                        aria-label={`Select ${item.name}`}
                       >
-                        <Download className="h-3.5 w-3.5" />
+                        {selected ? (
+                          <CheckSquare className="h-4 w-4 text-sky-400" />
+                        ) : (
+                          <Square className="h-4 w-4 opacity-70 sm:opacity-45 sm:group-hover:opacity-100" />
+                        )}
                       </button>
-                    )}
-                    {trashed ? (
                       <button
                         type="button"
-                        onClick={() => handleRestore(item)}
-                        className="p-1 text-slate-400 hover:text-emerald-400"
-                        title="Restore"
+                        onClick={(e) => {
+                          e.stopPropagation();
+                          setDetailItem(item);
+                        }}
+                        className="rounded-md p-1 text-slate-400 hover:bg-slate-800 hover:text-white opacity-100 sm:opacity-0 sm:group-hover:opacity-100 transition"
+                        title="Details"
                       >
-                        <RotateCcw className="h-3.5 w-3.5" />
+                        <Info className="h-3.5 w-3.5" />
                       </button>
-                    ) : (
+                    </div>
+
+                    <div
+                      onClick={() => (item.folder && !trashed ? navigateToFolder(item) : setDetailItem(item))}
+                      className={`h-16 rounded-xl border flex items-center justify-center ${getFileBadgeBg(item)}`}
+                    >
+                      {getFileIcon(item, true)}
+                    </div>
+
+                    <div className="min-w-0">
+                      <p className="text-xs font-semibold text-slate-100 truncate">{item.name}</p>
+                      <p className="text-[11px] text-slate-500 mt-0.5 tabular-nums">
+                        {item.folder ? 'Folder' : formatBytes(item.sizeBytes)}
+                      </p>
+                    </div>
+                  </div>
+                );
+              })}
+            </div>
+          ) : (
+            <div className="overflow-x-auto rounded-2xl border border-slate-800/80 bg-[#0d121c]/80">
+              <table className="w-full text-left text-sm">
+                <thead className="border-b border-slate-800/80 text-[11px] uppercase tracking-wider text-slate-500 bg-slate-900/50">
+                  <tr>
+                    <th className="w-10 px-4 py-3">
                       <button
                         type="button"
-                        onClick={() => handleRename(item)}
-                        className="p-1 text-slate-400 hover:text-white"
-                        title="Rename"
+                        onClick={toggleSelectAll}
+                        className="text-slate-500 hover:text-sky-400 transition"
+                        aria-label="Select all items"
                       >
-                        <Pencil className="h-3.5 w-3.5" />
+                        {allSelected ? (
+                          <CheckSquare className="h-4 w-4 text-sky-400" />
+                        ) : (
+                          <Square className="h-4 w-4" />
+                        )}
                       </button>
-                    )}
+                    </th>
+                    <th className="px-3 py-3 font-medium">Name</th>
+                    <th className="px-3 py-3 font-medium hidden sm:table-cell">Size</th>
+                    <th className="px-3 py-3 font-medium hidden md:table-cell">Modified</th>
+                    <th className="px-4 py-3 font-medium text-right">Actions</th>
+                  </tr>
+                </thead>
+                <tbody className="divide-y divide-slate-800/50">
+                  {items.map((item) => {
+                    const selected = selectedIds.has(item.id);
+                    return (
+                      <tr
+                        key={item.id}
+                        onDoubleClick={() => navigateToFolder(item)}
+                        className={`group transition ${
+                          selected ? 'bg-sky-500/10' : 'hover:bg-slate-800/35'
+                        }`}
+                      >
+                        <td className="px-4 py-2.5">
+                          <button
+                            type="button"
+                            onClick={() => toggleSelect(item.id)}
+                            className="text-slate-500 hover:text-sky-400 transition"
+                            aria-label={`Select ${item.name}`}
+                          >
+                            {selected ? (
+                              <CheckSquare className="h-4 w-4 text-sky-400" />
+                            ) : (
+                              <Square className="h-4 w-4 opacity-50 group-hover:opacity-100" />
+                            )}
+                          </button>
+                        </td>
+                        <td className="px-3 py-2.5">
+                          <div className="flex items-center gap-3 min-w-0">
+                            <div
+                              className={`h-8 w-8 rounded-lg border flex items-center justify-center shrink-0 ${getFileBadgeBg(item)}`}
+                            >
+                              {getFileIcon(item)}
+                            </div>
+                            {item.folder && !trashed ? (
+                              <button
+                                type="button"
+                                onClick={() => navigateToFolder(item)}
+                                className="text-xs font-semibold text-slate-100 hover:text-sky-400 transition truncate"
+                              >
+                                {item.name}
+                              </button>
+                            ) : (
+                              <button
+                                type="button"
+                                onClick={() => setDetailItem(item)}
+                                className="text-xs font-medium text-slate-100 hover:text-sky-300 transition truncate text-left"
+                              >
+                                {item.name}
+                              </button>
+                            )}
+                          </div>
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-400 hidden sm:table-cell tabular-nums">
+                          {item.folder ? '—' : formatBytes(item.sizeBytes)}
+                        </td>
+                        <td className="px-3 py-2.5 text-xs text-slate-400 hidden md:table-cell tabular-nums">
+                          {new Date(item.updatedAt).toLocaleDateString()}
+                        </td>
+                        <td className="px-4 py-2.5">
+                          <div className="flex items-center justify-end gap-1">
+                            <button
+                              type="button"
+                              onClick={() => setDetailItem(item)}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+                              title="Details"
+                            >
+                              <Info className="h-3.5 w-3.5" />
+                            </button>
+                            {!item.folder && !trashed && (
+                              <button
+                                type="button"
+                                onClick={() => handleDownload(item)}
+                                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+                                title="Download"
+                              >
+                                <Download className="h-3.5 w-3.5" />
+                              </button>
+                            )}
+                            {trashed ? (
+                              <button
+                                type="button"
+                                onClick={() => void handleRestore([item])}
+                                className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400 transition"
+                                title="Restore"
+                              >
+                                <RotateCcw className="h-3.5 w-3.5" />
+                              </button>
+                            ) : (
+                              <>
+                                <button
+                                  type="button"
+                                  onClick={() => {
+                                    setRenameTarget(item);
+                                    setRenameValue(item.name);
+                                  }}
+                                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+                                  title="Rename"
+                                >
+                                  <Pencil className="h-3.5 w-3.5" />
+                                </button>
+                                <button
+                                  type="button"
+                                  onClick={() => openMoveModal([item])}
+                                  className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-sky-300 transition"
+                                  title="Move"
+                                >
+                                  <FolderInput className="h-3.5 w-3.5" />
+                                </button>
+                              </>
+                            )}
+                            <button
+                              type="button"
+                              onClick={() => setDeleteTargets([item])}
+                              className="rounded-lg p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400 transition"
+                              title={trashed ? 'Delete permanently' : 'Move to trash'}
+                            >
+                              <Trash2 className="h-3.5 w-3.5" />
+                            </button>
+                          </div>
+                        </td>
+                      </tr>
+                    );
+                  })}
+                </tbody>
+              </table>
+            </div>
+          )}
+        </div>
+
+        {/* File Details Drawer */}
+        {detailItem && (
+          <aside className="hidden lg:flex w-72 shrink-0 flex-col border-l border-slate-800/80 bg-[#0c111b] p-5 overflow-y-auto">
+            <div className="flex items-center justify-between mb-5">
+              <h3 className="text-xs font-semibold uppercase tracking-wider text-slate-400">Details</h3>
+              <button
+                type="button"
+                onClick={() => setDetailItem(null)}
+                className="rounded-lg p-1 text-slate-400 hover:bg-slate-800 hover:text-white transition"
+              >
+                <X className="h-4 w-4" />
+              </button>
+            </div>
+
+            <div className={`h-28 rounded-2xl border flex items-center justify-center mb-4 ${getFileBadgeBg(detailItem)}`}>
+              {getFileIcon(detailItem, true)}
+            </div>
+
+            <p className="text-sm font-semibold text-white break-words">{detailItem.name}</p>
+            <p className="text-xs text-slate-500 mt-1">
+              {detailItem.folder ? 'Folder' : detailItem.mimeType || 'application/octet-stream'}
+            </p>
+
+            <div className="mt-5 space-y-3 border-t border-slate-800/80 pt-4 text-xs">
+              <DetailRow label="Size" value={detailItem.folder ? '—' : formatBytes(detailItem.sizeBytes)} />
+              <DetailRow label="Created" value={new Date(detailItem.createdAt).toLocaleString()} />
+              <DetailRow label="Modified" value={new Date(detailItem.updatedAt).toLocaleString()} />
+              <DetailRow label="Status" value={detailItem.trashed ? 'In Trash' : 'Active'} />
+            </div>
+
+            <div className="mt-6 space-y-2 border-t border-slate-800/80 pt-4">
+              {!detailItem.folder && !trashed && (
+                <button
+                  type="button"
+                  onClick={() => handleDownload(detailItem)}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 hover:bg-sky-400 py-2 text-xs font-semibold text-slate-950 transition"
+                >
+                  <Download className="h-3.5 w-3.5" />
+                  Download
+                </button>
+              )}
+              {trashed ? (
+                <button
+                  type="button"
+                  onClick={() => void handleRestore([detailItem])}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 py-2 text-xs font-semibold text-emerald-200 hover:bg-emerald-500/25 transition"
+                >
+                  <RotateCcw className="h-3.5 w-3.5" />
+                  Restore item
+                </button>
+              ) : (
+                <>
+                  <button
+                    type="button"
+                    onClick={() => {
+                      setRenameTarget(detailItem);
+                      setRenameValue(detailItem.name);
+                    }}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition"
+                  >
+                    <Pencil className="h-3.5 w-3.5" />
+                    Rename
+                  </button>
+                  <button
+                    type="button"
+                    onClick={() => openMoveModal([detailItem])}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800 transition"
+                  >
+                    <FolderInput className="h-3.5 w-3.5" />
+                    Move to folder
+                  </button>
+                </>
+              )}
+              <button
+                type="button"
+                onClick={() => setDeleteTargets([detailItem])}
+                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 py-2 text-xs font-medium text-rose-200 hover:bg-rose-500/20 transition"
+              >
+                <Trash2 className="h-3.5 w-3.5" />
+                {trashed ? 'Delete permanently' : 'Move to trash'}
+              </button>
+            </div>
+          </aside>
+        )}
+      </div>
+
+      {/* Mobile File Details Modal (for narrow screens / Android APK where side drawer is hidden) */}
+      <div className="lg:hidden">
+        <Modal
+          open={detailItem !== null}
+          onClose={() => setDetailItem(null)}
+          title={detailItem?.name ?? 'Details'}
+          subtitle={detailItem?.folder ? 'Folder' : detailItem?.mimeType || 'application/octet-stream'}
+        >
+          {detailItem && (
+            <div className="space-y-4">
+              <div className={`h-24 rounded-2xl border flex items-center justify-center ${getFileBadgeBg(detailItem)}`}>
+                {getFileIcon(detailItem, true)}
+              </div>
+              <div className="space-y-2.5 text-xs">
+                <DetailRow label="Size" value={detailItem.folder ? '—' : formatBytes(detailItem.sizeBytes)} />
+                <DetailRow label="Created" value={new Date(detailItem.createdAt).toLocaleString()} />
+                <DetailRow label="Modified" value={new Date(detailItem.updatedAt).toLocaleString()} />
+                <DetailRow label="Status" value={detailItem.trashed ? 'In Trash' : 'Active'} />
+              </div>
+              <div className="space-y-2 pt-2 border-t border-slate-800/80">
+                {!detailItem.folder && !trashed && (
+                  <button
+                    type="button"
+                    onClick={() => handleDownload(detailItem)}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-sky-500 hover:bg-sky-400 py-2.5 text-xs font-semibold text-slate-950"
+                  >
+                    <Download className="h-3.5 w-3.5" />
+                    Download
+                  </button>
+                )}
+                {trashed ? (
+                  <button
+                    type="button"
+                    onClick={() => void handleRestore([detailItem])}
+                    className="w-full inline-flex items-center justify-center gap-2 rounded-xl bg-emerald-500/15 border border-emerald-500/30 py-2.5 text-xs font-semibold text-emerald-200"
+                  >
+                    <RotateCcw className="h-3.5 w-3.5" />
+                    Restore item
+                  </button>
+                ) : (
+                  <div className="grid grid-cols-2 gap-2">
                     <button
                       type="button"
-                      onClick={() => handleDelete(item, trashed)}
-                      className="p-1 text-slate-400 hover:text-rose-400"
-                      title={trashed ? 'Delete permanently' : 'Move to trash'}
+                      onClick={() => {
+                        setRenameTarget(detailItem);
+                        setRenameValue(detailItem.name);
+                      }}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
                     >
-                      <Trash2 className="h-3.5 w-3.5" />
+                      <Pencil className="h-3.5 w-3.5" />
+                      Rename
+                    </button>
+                    <button
+                      type="button"
+                      onClick={() => openMoveModal([detailItem])}
+                      className="inline-flex items-center justify-center gap-1.5 rounded-xl border border-slate-700 py-2 text-xs font-medium text-slate-200 hover:bg-slate-800"
+                    >
+                      <FolderInput className="h-3.5 w-3.5" />
+                      Move
                     </button>
                   </div>
-                </div>
-                <div>
-                  <p className="text-sm font-medium text-slate-100 truncate">{item.name}</p>
-                  <p className="text-[11px] text-slate-500 mt-0.5">
-                    {item.folder ? 'Folder' : formatBytes(item.sizeBytes)}
-                  </p>
-                </div>
+                )}
+                <button
+                  type="button"
+                  onClick={() => setDeleteTargets([detailItem])}
+                  className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-rose-500/30 bg-rose-500/10 py-2 text-xs font-medium text-rose-200"
+                >
+                  <Trash2 className="h-3.5 w-3.5" />
+                  {trashed ? 'Delete permanently' : 'Move to trash'}
+                </button>
+              </div>
+            </div>
+          )}
+        </Modal>
+      </div>
+
+      {/* New Folder Modal */}
+      <Modal
+        open={newFolderOpen}
+        onClose={() => setNewFolderOpen(false)}
+        title="Create new folder"
+        subtitle={`Inside ${breadcrumbs[breadcrumbs.length - 1].name}`}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitCreateFolder();
+          }}
+          className="space-y-4"
+        >
+          <input
+            type="text"
+            autoFocus
+            required
+            value={newFolderName}
+            onChange={(e) => setNewFolderName(e.target.value)}
+            placeholder="e.g., Projects, Photos 2027"
+            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white placeholder:text-slate-500 focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setNewFolderOpen(false)}
+              className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusy || !newFolderName.trim()}
+              className="rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950"
+            >
+              {actionBusy ? 'Creating...' : 'Create folder'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Rename Modal */}
+      <Modal
+        open={renameTarget !== null}
+        onClose={() => setRenameTarget(null)}
+        title="Rename item"
+        subtitle={renameTarget?.name}
+      >
+        <form
+          onSubmit={(e) => {
+            e.preventDefault();
+            void submitRename();
+          }}
+          className="space-y-4"
+        >
+          <input
+            type="text"
+            autoFocus
+            required
+            value={renameValue}
+            onChange={(e) => setRenameValue(e.target.value)}
+            className="w-full rounded-xl border border-slate-700 bg-slate-950 px-3.5 py-2.5 text-sm text-white focus:border-sky-500 focus:ring-2 focus:ring-sky-500/20 focus:outline-none"
+          />
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setRenameTarget(null)}
+              className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="submit"
+              disabled={actionBusy || !renameValue.trim()}
+              className="rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950"
+            >
+              {actionBusy ? 'Saving...' : 'Save'}
+            </button>
+          </div>
+        </form>
+      </Modal>
+
+      {/* Move Modal */}
+      <Modal
+        open={moveTargets.length > 0}
+        onClose={() => setMoveTargets([])}
+        title={`Move ${moveTargets.length} item${moveTargets.length === 1 ? '' : 's'}`}
+        subtitle="Select a destination folder"
+      >
+        <div className="space-y-3">
+          <div className="flex items-center gap-1 flex-wrap text-xs text-slate-400">
+            {moveCrumbs.map((c, idx) => (
+              <div key={c.id ?? 'root'} className="flex items-center gap-1">
+                {idx > 0 && <ChevronRight className="h-3 w-3 text-slate-600" />}
+                <button
+                  type="button"
+                  onClick={() => {
+                    setMoveCrumbs(moveCrumbs.slice(0, idx + 1));
+                    setMoveBrowseId(c.id);
+                  }}
+                  className={idx === moveCrumbs.length - 1 ? 'text-white font-semibold' : 'hover:text-white'}
+                >
+                  {c.name}
+                </button>
               </div>
             ))}
           </div>
-        ) : (
-          <div className="overflow-x-auto rounded-xl border border-slate-800 bg-slate-900/40">
-            <table className="w-full text-left text-sm">
-              <thead className="border-b border-slate-800 text-xs uppercase text-slate-500">
-                <tr>
-                  <th className="px-4 py-3 font-medium">Name</th>
-                  <th className="px-4 py-3 font-medium hidden sm:table-cell">Size</th>
-                  <th className="px-4 py-3 font-medium hidden md:table-cell">Modified</th>
-                  <th className="px-4 py-3 font-medium text-right">Actions</th>
-                </tr>
-              </thead>
-              <tbody className="divide-y divide-slate-800/70">
-                {items.map((item) => (
-                  <tr
-                    key={item.id}
-                    onDoubleClick={() => {
-                      if (item.folder && !trashed) {
-                        setSearch('');
-                        setBreadcrumbs([...breadcrumbs, { id: item.id, name: item.name }]);
-                      }
-                    }}
-                    className="hover:bg-slate-800/40 transition"
-                  >
-                    <td className="px-4 py-3">
-                      <div className="flex items-center gap-3">
-                        {renderIcon(item)}
-                        {item.folder && !trashed ? (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              setSearch('');
-                              setBreadcrumbs([...breadcrumbs, { id: item.id, name: item.name }]);
-                            }}
-                            className="font-medium text-slate-100 hover:text-sky-400 transition truncate"
-                          >
-                            {item.name}
-                          </button>
-                        ) : (
-                          <span className="font-medium text-slate-100 truncate">{item.name}</span>
-                        )}
-                      </div>
-                    </td>
-                    <td className="px-4 py-3 text-slate-400 hidden sm:table-cell">
-                      {item.folder ? '—' : formatBytes(item.sizeBytes)}
-                    </td>
-                    <td className="px-4 py-3 text-slate-400 hidden md:table-cell">
-                      {new Date(item.updatedAt).toLocaleDateString()}
-                    </td>
-                    <td className="px-4 py-3">
-                      <div className="flex items-center justify-end gap-1.5">
-                        {!item.folder && !trashed && (
-                          <button
-                            type="button"
-                            onClick={() => {
-                              void api.triggerDownload(item.id, item.name).catch((err) => {
-                                setBannerError(err instanceof Error ? err.message : 'Download failed');
-                              });
-                            }}
-                            className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
-                            title="Download"
-                          >
-                            <Download className="h-4 w-4" />
-                          </button>
-                        )}
-                        {trashed ? (
-                          <button
-                            type="button"
-                            onClick={() => handleRestore(item)}
-                            className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-emerald-400"
-                            title="Restore"
-                          >
-                            <RotateCcw className="h-4 w-4" />
-                          </button>
-                        ) : (
-                          <button
-                            type="button"
-                            onClick={() => handleRename(item)}
-                            className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-white"
-                            title="Rename"
-                          >
-                            <Pencil className="h-4 w-4" />
-                          </button>
-                        )}
-                        <button
-                          type="button"
-                          onClick={() => handleDelete(item, trashed)}
-                          className="rounded p-1.5 text-slate-400 hover:bg-slate-800 hover:text-rose-400"
-                          title={trashed ? 'Delete permanently' : 'Move to trash'}
-                        >
-                          <Trash2 className="h-4 w-4" />
-                        </button>
-                      </div>
-                    </td>
-                  </tr>
-                ))}
-              </tbody>
-            </table>
+
+          <div className="max-h-52 overflow-y-auto rounded-xl border border-slate-800 bg-slate-950/70 divide-y divide-slate-800/60">
+            {moveFoldersLoading ? (
+              <p className="p-4 text-xs text-slate-500">Loading folders...</p>
+            ) : availableMoveFolders.length === 0 ? (
+              <p className="p-4 text-xs text-slate-500">No subfolders here. You can move directly into this folder.</p>
+            ) : (
+              availableMoveFolders.map((folder) => (
+                <button
+                  key={folder.id}
+                  type="button"
+                  onClick={() => {
+                    setMoveBrowseId(folder.id);
+                    setMoveCrumbs((prev) => [...prev, { id: folder.id, name: folder.name }]);
+                  }}
+                  className="w-full flex items-center gap-2.5 px-3.5 py-2.5 text-left text-xs text-slate-200 hover:bg-slate-800/60 transition"
+                >
+                  <Folder className="h-4 w-4 text-sky-400 shrink-0" />
+                  <span className="truncate flex-1">{folder.name}</span>
+                  <ChevronRight className="h-3.5 w-3.5 text-slate-600" />
+                </button>
+              ))
+            )}
           </div>
-        )}
-      </div>
+
+          <div className="flex justify-end gap-2 pt-1">
+            <button
+              type="button"
+              onClick={() => setMoveTargets([])}
+              className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void submitMove()}
+              className="rounded-xl bg-sky-500 hover:bg-sky-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-slate-950"
+            >
+              {actionBusy ? 'Moving...' : `Move here`}
+            </button>
+          </div>
+        </div>
+      </Modal>
+
+      {/* Delete Confirmation Modal */}
+      <Modal
+        open={deleteTargets.length > 0}
+        onClose={() => setDeleteTargets([])}
+        title={trashed ? 'Delete permanently?' : 'Move to trash?'}
+        subtitle={
+          deleteTargets.length === 1
+            ? deleteTargets[0].name
+            : `${deleteTargets.length} selected items`
+        }
+      >
+        <div className="space-y-4">
+          <p className="text-xs text-slate-300 leading-relaxed">
+            {trashed
+              ? 'This action cannot be undone. The selected items and any files inside selected folders will be permanently removed from disk and your quota will be freed.'
+              : 'Selected items will be moved to Trash. You can restore them later.'}
+          </p>
+          <div className="flex justify-end gap-2">
+            <button
+              type="button"
+              onClick={() => setDeleteTargets([])}
+              className="rounded-xl border border-slate-700 px-3.5 py-2 text-xs font-medium text-slate-300 hover:bg-slate-800"
+            >
+              Cancel
+            </button>
+            <button
+              type="button"
+              disabled={actionBusy}
+              onClick={() => void submitDelete()}
+              className="rounded-xl bg-rose-500 hover:bg-rose-400 disabled:opacity-50 px-4 py-2 text-xs font-semibold text-white"
+            >
+              {actionBusy ? 'Working...' : trashed ? 'Delete permanently' : 'Move to trash'}
+            </button>
+          </div>
+        </div>
+      </Modal>
+    </div>
+  );
+}
+
+function DetailRow({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex items-start justify-between gap-3">
+      <span className="text-slate-500 shrink-0">{label}</span>
+      <span className="text-slate-200 text-right break-words tabular-nums">{value}</span>
     </div>
   );
 }

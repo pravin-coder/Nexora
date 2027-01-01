@@ -67,7 +67,7 @@ nexora:
   thumbnail-max-dimension: ${THUMBNAIL_MAX_DIMENSION:480}
   rate-limit-rpm: ${RATE_LIMIT_RPM:120}
   rate-limit-auth-rpm: ${RATE_LIMIT_AUTH_RPM:20}
-  rate-limit-upload-rpm: ${RATE_LIMIT_UPLOAD_RPM:30}
+  rate-limit-upload-rpm: ${RATE_LIMIT_UPLOAD_RPM:120}
   trusted-proxies: ${NEXORA_TRUSTED_PROXIES:127.0.0.1,::1,0:0:0:0:0:0:0:1,172.16.0.0/12}
   jwt:
     secret: ${JWT_SECRET:dev-only-insecure-secret-change-me-at-least-64-bytes-long-for-hs256-signing!!}

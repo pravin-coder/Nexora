@@ -139,6 +139,7 @@ public class FileService {
 
         try (ConcurrencyControlService.UploadPermit permit = concurrencyControlService.acquireUploadPermit()) {
             storagePathService.provisionUserRoot(storageUuid);
+            Files.createDirectories(storagePathService.getTempDir());
             Path tempFile = Files.createTempFile(storagePathService.getTempDir(), "nx-up-", ".tmp");
             String sha256;
             long written = 0L;

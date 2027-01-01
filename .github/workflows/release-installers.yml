@@ -174,7 +174,17 @@ jobs:
 
       - name: Sync Capacitor Android project and build debug APK
         working-directory: mobile-capacitor
+        env:
+          VITE_API_BASE_URL: ${{ env.NEXORA_BUILD_API_BASE_URL }}
         run: |
+          node -e "
+            const fs = require('node:fs');
+            const p = 'capacitor.config.ts';
+            const host = new URL(process.env.VITE_API_BASE_URL).hostname;
+            let cfg = fs.readFileSync(p, 'utf8');
+            cfg = cfg.replace('homeserver.tail9f57bb.ts.net', host);
+            fs.writeFileSync(p, cfg);
+          "
           npm ci
           if [ ! -d "android" ]; then npx cap add android; fi
           npx cap sync android
