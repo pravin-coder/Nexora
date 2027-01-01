@@ -62,8 +62,9 @@ public class NexoraProperties {
 
     public static class Sso {
         private boolean enabled = false;
+        private String provider = "oidc";
         private String providerName = "Single Sign-On";
-        private String issuerUrl = "";
+        private String issuerUri = "";
         private String authorizationEndpoint = "";
         private String tokenEndpoint = "";
         private String userinfoEndpoint = "";
@@ -76,10 +77,12 @@ public class NexoraProperties {
 
         public boolean isEnabled() { return enabled; }
         public void setEnabled(boolean enabled) { this.enabled = enabled; }
+        public String getProvider() { return provider; }
+        public void setProvider(String provider) { this.provider = provider; }
         public String getProviderName() { return providerName; }
         public void setProviderName(String providerName) { this.providerName = providerName; }
-        public String getIssuerUrl() { return issuerUrl; }
-        public void setIssuerUrl(String issuerUrl) { this.issuerUrl = issuerUrl; }
+        public String getIssuerUri() { return issuerUri; }
+        public void setIssuerUri(String issuerUri) { this.issuerUri = issuerUri; }
         public String getAuthorizationEndpoint() { return authorizationEndpoint; }
         public void setAuthorizationEndpoint(String authorizationEndpoint) { this.authorizationEndpoint = authorizationEndpoint; }
         public String getTokenEndpoint() { return tokenEndpoint; }

@@ -48,6 +48,10 @@ public class SsoService {
     private static final Logger log = LoggerFactory.getLogger(SsoService.class);
     private static final String STATE_COOKIE_NAME = "nexora_sso_state";
     private static final String PROVIDER_KEY = "oidc";
+    private static final String GOOGLE_ISSUER_URI = "https://accounts.google.com";
+    private static final String GOOGLE_AUTHORIZATION_ENDPOINT = "https://accounts.google.com/o/oauth2/v2/auth";
+    private static final String GOOGLE_TOKEN_ENDPOINT = "https://oauth2.googleapis.com/token";
+    private static final String GOOGLE_USERINFO_ENDPOINT = "https://openidconnect.googleapis.com/v1/userinfo";
 
     public record SsoStatusDto(
             boolean enabled,
@@ -105,7 +109,7 @@ public class SsoService {
         return new SsoStatusDto(
                 enabledOverride.get() && configured,
                 configured,
-                properties.getSso().getProviderName(),
+                providerName(),
                 autoProvisionOverride.get(),
                 emailLinkingOverride.get()
         );
@@ -120,11 +124,14 @@ public class SsoService {
 
     public boolean isConfigured() {
         NexoraProperties.Sso sso = properties.getSso();
-        return notBlank(sso.getAuthorizationEndpoint())
-                && notBlank(sso.getTokenEndpoint())
-                && notBlank(sso.getUserinfoEndpoint())
+        return (!isGoogleProvider(sso) || hasGoogleIssuer(sso))
+                && notBlank(authorizationEndpoint())
+                && notBlank(tokenEndpoint())
+                && notBlank(userinfoEndpoint())
                 && notBlank(sso.getClientId())
-                && notBlank(sso.getRedirectUri());
+                && (!isGoogleProvider(sso) || notBlank(sso.getClientSecret()))
+                && notBlank(sso.getRedirectUri())
+                && isValidRedirectUri(sso.getRedirectUri());
     }
 
     public String buildAuthorizationRedirect(HttpServletResponse response) {
@@ -149,13 +156,14 @@ public class SsoService {
                 .httpOnly(true)
                 .secure(properties.getJwt().isCookieSecure())
                 .sameSite("Lax")
-                .path("/api/v1/auth/sso")
+                .path(stateCookiePath())
                 .maxAge(Duration.ofSeconds(300))
                 .build();
         response.addHeader(HttpHeaders.SET_COOKIE, stateCookie.toString());
 
-        String sep = sso.getAuthorizationEndpoint().contains("?") ? "&" : "?";
-        return sso.getAuthorizationEndpoint() + sep
+        String endpoint = authorizationEndpoint();
+        String sep = endpoint.contains("?") ? "&" : "?";
+        return endpoint + sep
                 + "response_type=code"
                 + "&client_id=" + encode(sso.getClientId())
                 + "&redirect_uri=" + encode(sso.getRedirectUri())
@@ -232,7 +240,7 @@ public class SsoService {
 
         authService.issueSessionForUser(user, response);
         auditLogRepository.log(user.id(), user.email(), "USER_LOGIN_SSO", "USER", user.id(),
-                "Signed in via " + properties.getSso().getProviderName(), ip);
+                "Signed in via " + providerName(), ip);
     }
 
     public UserRecord resolveOrProvisionUser(String subject, String email, boolean emailVerified, String displayName, String ip) {
@@ -337,7 +345,7 @@ public class SsoService {
         }
 
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(sso.getTokenEndpoint()))
+            HttpRequest req = HttpRequest.newBuilder(URI.create(tokenEndpoint()))
                     .timeout(Duration.ofSeconds(15))
                     .header("Content-Type", "application/x-www-form-urlencoded")
                     .header("Accept", "application/json")
@@ -361,7 +369,7 @@ public class SsoService {
     private JsonNode fetchUserInfo(String accessToken) {
         NexoraProperties.Sso sso = properties.getSso();
         try {
-            HttpRequest req = HttpRequest.newBuilder(URI.create(sso.getUserinfoEndpoint()))
+            HttpRequest req = HttpRequest.newBuilder(URI.create(userinfoEndpoint()))
                     .timeout(Duration.ofSeconds(15))
                     .header("Authorization", "Bearer " + accessToken)
                     .header("Accept", "application/json")
@@ -387,10 +395,68 @@ public class SsoService {
                 .httpOnly(true)
                 .secure(properties.getJwt().isCookieSecure())
                 .sameSite("Lax")
-                .path("/api/v1/auth/sso")
+                .path(stateCookiePath())
                 .maxAge(Duration.ZERO)
                 .build();
         response.addHeader(HttpHeaders.SET_COOKIE, cleared.toString());
+    }
+
+    private String authorizationEndpoint() {
+        NexoraProperties.Sso sso = properties.getSso();
+        if (notBlank(sso.getAuthorizationEndpoint())) return sso.getAuthorizationEndpoint();
+        return isGoogleProvider(sso) && hasGoogleIssuer(sso) ? GOOGLE_AUTHORIZATION_ENDPOINT : "";
+    }
+
+    private String tokenEndpoint() {
+        NexoraProperties.Sso sso = properties.getSso();
+        if (notBlank(sso.getTokenEndpoint())) return sso.getTokenEndpoint();
+        return isGoogleProvider(sso) && hasGoogleIssuer(sso) ? GOOGLE_TOKEN_ENDPOINT : "";
+    }
+
+    private String userinfoEndpoint() {
+        NexoraProperties.Sso sso = properties.getSso();
+        if (notBlank(sso.getUserinfoEndpoint())) return sso.getUserinfoEndpoint();
+        return isGoogleProvider(sso) && hasGoogleIssuer(sso) ? GOOGLE_USERINFO_ENDPOINT : "";
+    }
+
+    private String providerName() {
+        NexoraProperties.Sso sso = properties.getSso();
+        if (isGoogleProvider(sso)) return "Google";
+        return notBlank(sso.getProviderName()) ? sso.getProviderName() : "Single Sign-On";
+    }
+
+    private static boolean isGoogleProvider(NexoraProperties.Sso sso) {
+        return "google".equalsIgnoreCase(sso.getProvider() == null ? "" : sso.getProvider().trim());
+    }
+
+    private static boolean hasGoogleIssuer(NexoraProperties.Sso sso) {
+        String issuer = sso.getIssuerUri() == null ? "" : sso.getIssuerUri().trim();
+        while (issuer.endsWith("/")) {
+            issuer = issuer.substring(0, issuer.length() - 1);
+        }
+        return GOOGLE_ISSUER_URI.equalsIgnoreCase(issuer);
+    }
+
+    private static boolean isValidRedirectUri(String redirectUri) {
+        try {
+            URI uri = URI.create(redirectUri);
+            return uri.isAbsolute() && notBlank(uri.getHost());
+        } catch (IllegalArgumentException ex) {
+            return false;
+        }
+    }
+
+    private String stateCookiePath() {
+        String redirectUri = properties.getSso().getRedirectUri();
+        if (!notBlank(redirectUri)) {
+            return "/api/v1/auth/sso";
+        }
+        try {
+            String path = URI.create(redirectUri).getPath();
+            return notBlank(path) ? path : "/";
+        } catch (IllegalArgumentException ex) {
+            return "/api/v1/auth/sso";
+        }
     }
 
     private String extractCookie(HttpServletRequest request, String name) {

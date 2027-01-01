@@ -401,7 +401,7 @@ export function AdminDashboard() {
                 <p className="text-[11px] text-slate-400">
                   {overview.sso.configured
                     ? 'Identity provider endpoints configured.'
-                    : 'Configure SSO_* environment variables on the server to enable SSO login.'}
+                    : 'Configure NEXORA_SSO_* environment variables on the server to enable SSO login.'}
                 </p>
               </div>
               <span

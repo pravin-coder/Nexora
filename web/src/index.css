@@ -53,6 +53,25 @@ body {
     radial-gradient(at 100% 0%, rgba(99, 102, 241, 0.06) 0px, transparent 44%);
 }
 
+.nx-sso-button {
+  border: 1px solid var(--nx-border-strong);
+  background-color: var(--nx-surface-raised);
+  color: var(--nx-text);
+}
+
+.nx-sso-button:hover {
+  background-color: var(--nx-surface);
+}
+
+.nx-sso-button:focus-visible {
+  outline: 2px solid var(--nx-accent);
+  outline-offset: 2px;
+}
+
+.nx-sso-button svg {
+  color: var(--nx-accent);
+}
+
 /* Clean, high-contrast Light Mode adaptation for surfaces & text */
 :root[data-theme="light"] .nx-canvas {
   background-color: #f4f6fa;

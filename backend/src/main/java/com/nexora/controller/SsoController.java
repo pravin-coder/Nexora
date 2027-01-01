@@ -14,7 +14,6 @@ import java.net.URLEncoder;
 import java.nio.charset.StandardCharsets;
 
 @RestController
-@RequestMapping("/api/v1/auth/sso")
 public class SsoController {
     private final SsoService ssoService;
     private final NexoraProperties properties;
@@ -24,12 +23,12 @@ public class SsoController {
         this.properties = properties;
     }
 
-    @GetMapping("/status")
+    @GetMapping("/api/v1/auth/sso/status")
     public SsoService.SsoStatusDto status() {
         return ssoService.getStatus();
     }
 
-    @GetMapping("/start")
+    @GetMapping("/api/v1/auth/sso/start")
     public ResponseEntity<Void> start(HttpServletResponse response) {
         String redirectUrl = ssoService.buildAuthorizationRedirect(response);
         return ResponseEntity.status(HttpStatus.FOUND)
@@ -37,7 +36,7 @@ public class SsoController {
                 .build();
     }
 
-    @GetMapping("/callback")
+    @GetMapping({"/api/v1/auth/sso/callback", "/login/oauth2/code/google"})
     public ResponseEntity<Void> callback(
             @RequestParam(required = false) String code,
             @RequestParam(required = false) String state,

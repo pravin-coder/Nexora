@@ -1,7 +1,7 @@
 server:
   port: ${SERVER_PORT:8080}
   address: ${SERVER_ADDRESS:127.0.0.1}
-  forward-headers-strategy: none
+  forward-headers-strategy: framework
   compression:
     enabled: true
     mime-types: application/json,text/plain,text/css,application/javascript
@@ -82,19 +82,20 @@ nexora:
     email: ${ADMIN_EMAIL:}
     password: ${ADMIN_PASSWORD:}
   sso:
-    enabled: ${SSO_ENABLED:false}
-    provider-name: ${SSO_PROVIDER_NAME:Single Sign-On}
-    issuer-url: ${SSO_ISSUER_URL:}
-    authorization-endpoint: ${SSO_AUTHORIZATION_ENDPOINT:}
-    token-endpoint: ${SSO_TOKEN_ENDPOINT:}
-    userinfo-endpoint: ${SSO_USERINFO_ENDPOINT:}
-    client-id: ${SSO_CLIENT_ID:}
-    client-secret: ${SSO_CLIENT_SECRET:}
-    redirect-uri: ${SSO_REDIRECT_URI:}
-    scopes: ${SSO_SCOPES:openid profile email}
-    allow-auto-provision: ${SSO_ALLOW_AUTO_PROVISION:true}
+    enabled: ${NEXORA_SSO_ENABLED:false}
+    provider: ${NEXORA_SSO_PROVIDER:oidc}
+    provider-name: ${NEXORA_SSO_PROVIDER_NAME:Single Sign-On}
+    issuer-uri: ${NEXORA_SSO_ISSUER_URI:}
+    authorization-endpoint: ${NEXORA_SSO_AUTHORIZATION_ENDPOINT:}
+    token-endpoint: ${NEXORA_SSO_TOKEN_ENDPOINT:}
+    userinfo-endpoint: ${NEXORA_SSO_USERINFO_ENDPOINT:}
+    client-id: ${NEXORA_SSO_CLIENT_ID:}
+    client-secret: ${NEXORA_SSO_CLIENT_SECRET:}
+    redirect-uri: ${NEXORA_SSO_REDIRECT_URI:}
+    scopes: ${NEXORA_SSO_SCOPES:openid profile email}
+    allow-auto-provision: ${NEXORA_SSO_ALLOW_AUTO_PROVISION:true}
     # Disabled by default; even when enabled, email_verified=true is strictly required before linking.
-    allow-account-linking-by-email: ${SSO_ALLOW_LINKING_BY_EMAIL:false}
+    allow-account-linking-by-email: ${NEXORA_SSO_AUTO_LINK_BY_EMAIL:false}
 
 logging:
   level:

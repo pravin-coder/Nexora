@@ -112,7 +112,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
 
           <div className="relative z-10 flex items-center justify-between text-[11px] text-slate-500 pt-6 border-t border-slate-800/70">
             <span>End-to-end session security</span>
-            <span>Nexora v1.0</span>
+            <span>Nexora v2.0</span>
           </div>
         </div>
 
@@ -124,7 +124,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             </div>
             <div>
               <h1 className="text-xl font-bold tracking-tight text-white">Nexora</h1>
-              <p className="text-xs text-slate-400">Enterprise Drive &amp; Photos</p>
+              <p className="text-xs text-slate-400">Nexora v2.0 | Enterprise Drive &amp; Photos</p>
             </div>
           </div>
 
@@ -249,7 +249,7 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
             </button>
           </form>
 
-          {ssoStatus?.enabled && (
+          {ssoStatus?.enabled && ssoStatus.configured && (
             <div className="mt-5 space-y-4">
               <div className="relative flex items-center">
                 <div className="flex-grow border-t border-slate-800" />
@@ -260,9 +260,10 @@ export function AuthScreen({ onAuthenticated }: AuthScreenProps) {
               </div>
               <a
                 href={api.ssoStartUrl()}
-                className="w-full inline-flex items-center justify-center gap-2 rounded-xl border border-slate-700 bg-slate-900 hover:bg-slate-800 py-2.5 text-xs font-semibold text-slate-100 transition"
+                className="nx-sso-button w-full inline-flex items-center justify-center gap-2 rounded-xl py-2.5 text-xs font-semibold transition"
+                aria-label={`Continue with ${ssoStatus.providerName}`}
               >
-                <LogIn className="h-4 w-4 text-sky-400" />
+                <LogIn className="h-4 w-4" />
                 Continue with {ssoStatus.providerName}
               </a>
             </div>

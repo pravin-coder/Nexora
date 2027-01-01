@@ -2,8 +2,10 @@ package com.nexora;
 
 import com.fasterxml.jackson.databind.JsonNode;
 import com.fasterxml.jackson.databind.ObjectMapper;
+import com.nexora.config.NexoraProperties;
 import com.nexora.model.UserRecord;
 import com.nexora.repository.UserRepository;
+import com.nexora.service.SsoService;
 import org.junit.jupiter.api.Test;
 import org.junit.jupiter.api.io.TempDir;
 import org.springframework.beans.factory.annotation.Autowired;
@@ -56,6 +58,12 @@ class SettingsExportAndSsoTest {
 
     @Autowired
     private UserRepository userRepository;
+
+    @Autowired
+    private NexoraProperties properties;
+
+    @Autowired
+    private SsoService ssoService;
 
     @Autowired
     private PasswordEncoder passwordEncoder;
@@ -274,6 +282,56 @@ class SettingsExportAndSsoTest {
         mockMvc.perform(get("/api/v1/auth/sso/callback"))
                 .andExpect(status().isFound())
                 .andExpect(header().string(HttpHeaders.LOCATION, org.hamcrest.Matchers.startsWith("/?sso_error=")));
+
+        mockMvc.perform(get("/login/oauth2/code/google")
+                        .param("error", "access_denied")
+                        .param("error_description", "User cancelled login"))
+                .andExpect(status().isFound())
+                .andExpect(header().string(HttpHeaders.LOCATION, "/?sso_error=User+cancelled+login"));
+    }
+
+    @Test
+    void googleSsoConfigurationUsesProviderDefaultsAndCallbackCookiePath() throws Exception {
+        NexoraProperties.Sso sso = properties.getSso();
+        boolean wasEnabled = ssoService.getStatus().enabled();
+        boolean oldConfiguredEnabled = sso.isEnabled();
+        String oldProvider = sso.getProvider();
+        String oldIssuer = sso.getIssuerUri();
+        String oldClientId = sso.getClientId();
+        String oldClientSecret = sso.getClientSecret();
+        String oldRedirectUri = sso.getRedirectUri();
+
+        try {
+            sso.setEnabled(true);
+            sso.setProvider("google");
+            sso.setIssuerUri("https://accounts.google.com");
+            sso.setClientId("test-google-client-id");
+            sso.setClientSecret("test-google-client-secret");
+            sso.setRedirectUri("https://homeserver.tail9f57bb.ts.net/login/oauth2/code/google");
+            ssoService.updatePolicy(true, null, null);
+
+            mockMvc.perform(get("/api/v1/auth/sso/status"))
+                    .andExpect(status().isOk())
+                    .andExpect(jsonPath("$.enabled").value(true))
+                    .andExpect(jsonPath("$.configured").value(true))
+                    .andExpect(jsonPath("$.providerName").value("Google"));
+
+            MvcResult start = mockMvc.perform(get("/api/v1/auth/sso/start"))
+                    .andExpect(status().isFound())
+                    .andExpect(header().string(HttpHeaders.LOCATION,
+                            org.hamcrest.Matchers.startsWith("https://accounts.google.com/o/oauth2/v2/auth?")))
+                    .andReturn();
+            assertTrue(start.getResponse().getHeader(HttpHeaders.SET_COOKIE)
+                    .contains("Path=/login/oauth2/code/google"));
+        } finally {
+            sso.setEnabled(oldConfiguredEnabled);
+            sso.setProvider(oldProvider);
+            sso.setIssuerUri(oldIssuer);
+            sso.setClientId(oldClientId);
+            sso.setClientSecret(oldClientSecret);
+            sso.setRedirectUri(oldRedirectUri);
+            ssoService.updatePolicy(wasEnabled, null, null);
+        }
     }
 
     private Map<String, String> readZipEntries(byte[] zipBytes) throws Exception {
